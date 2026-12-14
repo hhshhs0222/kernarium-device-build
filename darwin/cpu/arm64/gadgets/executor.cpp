@@ -2236,6 +2236,51 @@ private:
 	};
 	using SlabPointer = std::unique_ptr<Slab, SlabDelete>;
 
+	/* A table entry for one slab. `std::unique_ptr` with a stateful deleter
+	 * has no default constructor, so a fixed `std::array` of them cannot be
+	 * default-initialised; this wrapper gives the empty entry a value and
+	 * keeps pointer syntax at every call site. */
+	class SlabSlot final {
+	public:
+		SlabSlot() noexcept = default;
+		SlabSlot(SlabPointer pointer) noexcept :
+			pointer_{std::move(pointer)}
+		{}
+		SlabSlot &operator=(SlabPointer pointer) noexcept
+		{
+			pointer_ = std::move(pointer);
+			return *this;
+		}
+		[[nodiscard]] explicit operator bool() const noexcept
+		{
+			return pointer_ != nullptr;
+		}
+		[[nodiscard]] Slab *get() const noexcept
+		{
+			return pointer_.get();
+		}
+		[[nodiscard]] Slab *operator->() const noexcept
+		{
+			return pointer_.get();
+		}
+		[[nodiscard]] Slab &operator*() const noexcept
+		{
+			return *pointer_;
+		}
+		friend bool operator==(const SlabSlot &slot,
+			std::nullptr_t) noexcept
+		{
+			return slot.pointer_ == nullptr;
+		}
+		friend bool operator!=(const SlabSlot &slot,
+			std::nullptr_t) noexcept
+		{
+			return slot.pointer_ != nullptr;
+		}
+	private:
+		SlabPointer pointer_{nullptr, SlabDelete{}};
+	};
+
 	struct Location final {
 		std::size_t set;
 		std::size_t slab;
@@ -2907,7 +2952,7 @@ private:
 	std::uint64_t lru_tomb_{};
 #endif
 	::uml::memory::DomainHeap slab_heap_;
-	std::array<SlabPointer, slab_count> slabs_;
+	std::array<SlabSlot, slab_count> slabs_;
 	std::array<std::uint8_t, set_count> next_replacement_{};
 };
 

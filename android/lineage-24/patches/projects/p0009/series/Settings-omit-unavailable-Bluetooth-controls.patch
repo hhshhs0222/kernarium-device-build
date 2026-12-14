@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Wed, 26 Aug 2026 06:15:50 +0000
+Subject: [PATCH] Settings omit unavailable Bluetooth controls
+
+A product without a Bluetooth controller has no Bluetooth. Remove the
+Bluetooth developer option and the media output switcher, and disable the
+connected-device and Bluetooth activities, including their intent routes,
+so no Settings screen or external intent reaches a Bluetooth page the
+product cannot serve. A boot whose host shares a Bluetooth LE controller
+has the connected devices, connection preferences, Bluetooth dashboard,
+device details and previously connected pages and the two Bluetooth
+shortcut aliases again: the system configuration of the Bluetooth
+permission directory, which only such a boot reads, overrides their
+default state while the packages are scanned. No boot stores a component
+state, and the tile rules that stored the connected devices and Bluetooth
+shortcut states are removed. A state stored by an earlier image would
+still win over the override, so a receiver for the broadcast that the
+platform sends each user once after the build fingerprint changes,
+before boot completed, returns those seven components to their default
+state. The pairing page, device picker, hearing device pages and audio
+sharing pages stay disabled, and the "Pair new device" rows of the
+connected devices and Bluetooth pages are unavailable: Bluetooth here is
+for LE, central only, and refuses pairing.
+
+The Accessibility page built a hearing devices row from a controller
+that dereferences the Bluetooth manager, which a device without an
+adapter does not have, so the page crashed when it attached. Remove the
+row and the call that configured its controller. HearingAidHelper,
+which the search index, the Catalyst hearing devices screen and the
+page controllers also ask, now tolerates a missing manager and reports
+no hearing aid support without a profile manager, so those pages are
+neither indexed nor available. The accessibility details intent for the
+hearing aids component opened the page directly; it now does so only
+where the helper reports support, and otherwise opens the Accessibility
+page, as it does for a component that nothing implements.
+
+Disable the hearing devices, hearing device pairing and Bluetooth
+pairing activities, the device picker, the audio stream dialog and the
+old Bluetooth settings alias as well: their public actions started
+pages that crash without an adapter or have nothing to show.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ AndroidManifest.xml                           | 21 +++++++
+ res/xml/accessibility_settings.xml            |  9 ---
+ res/xml/development_settings.xml              |  5 --
+ res/xml/sound_settings.xml                    |  9 ---
+ .../android/settings/SettingsActivity.java    | 11 ----
+ .../AccessibilityDetailsSettingsFragment.java |  3 +-
+ .../accessibility/AccessibilitySettings.java  |  7 ---
+ .../accessibility/HearingAidHelper.java       | 17 ++++-
+ .../bluetooth/BluetoothComponentReset.java    | 63 +++++++++++++++++++
+ .../BluetoothPairingPreferenceController.java |  4 +-
+ .../AddDevicePreferenceController.java        |  6 +-
+ .../DevelopmentSettingsDashboardFragment.java |  2 -
+ 12 files changed, 105 insertions(+), 52 deletions(-)
+ create mode 100644 src/com/android/settings/bluetooth/BluetoothComponentReset.java
+
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index e45bc1b23bf66abe198c3c9aac4d468cc21cc028..8eb4f85e0daa22ccda1d9b96abb277ba2af22088 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -367,6 +367,7 @@
+             android:name=".Settings$ConnectedDeviceDashboardActivity"
+             android:label="@string/connected_devices_dashboard_title"
+             android:exported="true"
++            android:enabled="false"
+             android:icon="@drawable/ic_homepage_connected_device">
+             <intent-filter android:priority="1">
+                 <action android:name="android.settings.BLUETOOTH_SETTINGS" />
+@@ -780,6 +781,7 @@
+             android:name="Settings$BluetoothSettingsActivity"
+             android:label="@string/devices_title"
+             android:targetActivity=".Settings$ConnectedDeviceDashboardActivity"
++            android:enabled="false"
+             android:exported="true">
+             <intent-filter android:priority="10">
+                 <action android:name="android.intent.action.MAIN" />
+@@ -793,6 +795,7 @@
+ 
+         <!-- Keep compatibility with old shortcuts. -->
+         <activity-alias android:name=".bluetooth.BluetoothSettings"
++                        android:enabled="false"
+                         android:label="@string/devices_title"
+                         android:targetActivity="Settings$BluetoothSettingsActivity"
+                         android:exported="true"
+@@ -891,6 +894,7 @@
+         </activity>
+ 
+         <activity android:name=".bluetooth.DevicePickerActivity"
++                android:enabled="false"
+                 android:label="@string/device_picker"
+                 android:configChanges="orientation|keyboardHidden|screenSize"
+                 android:exported="true"
+@@ -1851,6 +1855,7 @@
+ 
+         <activity
+             android:name=".Settings$BlueToothPairingActivity"
++            android:enabled="false"
+             android:label="@string/bluetooth_pairing_page_title"
+             android:permission="android.permission.BLUETOOTH_SCAN"
+             android:exported="true">
+@@ -1868,6 +1873,7 @@
+ 
+         <activity
+             android:name=".Settings$HearingDevicesActivity"
++            android:enabled="false"
+             android:label="@string/accessibility_hearingaid_title"
+             android:exported="true">
+             <intent-filter android:priority="1">
+@@ -1884,6 +1890,7 @@
+ 
+         <activity
+             android:name=".Settings$HearingDevicesPairingActivity"
++            android:enabled="false"
+             android:label="@string/accessibility_hearing_device_pairing_title"
+             android:permission="android.permission.BLUETOOTH_SCAN"
+             android:exported="true">
+@@ -3724,6 +3731,14 @@
+             </intent-filter>
+         </activity>
+ 
++        <!-- After an image update, the Bluetooth pages return to the state the boot gives them. -->
++        <receiver android:name=".bluetooth.BluetoothComponentReset"
++            android:exported="false">
++            <intent-filter>
++                <action android:name="android.intent.action.PRE_BOOT_COMPLETED" />
++            </intent-filter>
++        </receiver>
++
+         <receiver android:name=".bluetooth.LeAudioProfileEnablementRequestReceiver"
+             android:exported="true"
+             android:permission="android.permission.BLUETOOTH_PRIVILEGED">
+@@ -5457,6 +5472,7 @@
+ 
+         <activity android:name="Settings$AdvancedConnectedDeviceActivity"
+                   android:exported="true"
++                  android:enabled="false"
+                   android:label="@string/connected_device_connections_title">
+             <intent-filter android:priority="1">
+                 <action android:name="com.android.settings.ADVANCED_CONNECTED_DEVICE_SETTINGS" />
+@@ -5488,6 +5504,7 @@
+         <activity android:name="Settings$BluetoothDeviceDetailActivity"
+                   android:label="@string/device_details_title"
+                   android:exported="true"
++                  android:enabled="false"
+                   android:permission="android.permission.BLUETOOTH_CONNECT">
+             <intent-filter android:priority="1">
+                 <action android:name="com.android.settings.BLUETOOTH_DEVICE_DETAIL_SETTINGS" />
+@@ -5505,6 +5522,7 @@
+             android:name=".Settings$PreviouslyConnectedDeviceActivity"
+             android:label="@string/connected_device_saved_title"
+             android:exported="true"
++            android:enabled="false"
+             android:permission="android.permission.BLUETOOTH_CONNECT"
+             android:icon="@drawable/ic_homepage_connected_device">
+             <intent-filter android:priority="1">
+@@ -5975,6 +5993,7 @@
+         <activity android:name="Settings$BluetoothDashboardActivity"
+             android:label="@string/bluetooth_settings_title"
+             android:permission="android.permission.BLUETOOTH_CONNECT"
++            android:enabled="false"
+             android:exported="true">
+             <intent-filter>
+                 <action android:name="android.settings.BLUETOOTH_DASHBOARD_SETTINGS" />
+@@ -5987,6 +6006,7 @@
+         <activity
+             android:name="com.android.settings.connecteddevice.audiosharing.AudioSharingActivity"
+             android:label="@string/audio_sharing_title"
++            android:enabled="false"
+             android:exported="true">
+             <intent-filter>
+                 <action android:name="com.android.settings.BLUETOOTH_AUDIO_SHARING_SETTINGS" />
+@@ -5998,6 +6018,7 @@
+ 
+         <activity
+             android:name="com.android.settings.connecteddevice.audiosharing.audiostreams.AudioStreamConfirmDialogActivity"
++            android:enabled="false"
+             android:exported="true"
+             android:theme="@style/Transparent"
+             android:configChanges="orientation|keyboardHidden|screenSize">
+diff --git a/res/xml/accessibility_settings.xml b/res/xml/accessibility_settings.xml
+index b0ccb3cdd25b5d9f0a1607bd04054c07e59bbb8c..c2ae54558c478ae0616393695b44bf798a893b80 100644
+--- a/res/xml/accessibility_settings.xml
++++ b/res/xml/accessibility_settings.xml
+@@ -180,15 +180,6 @@
+             settings:searchable="true"
+             settings:controller="com.android.settings.accessibility.FlashNotificationsPreferenceController" />
+ 
+-        <Preference
+-            android:key="hearing_aid_preference"
+-            android:icon="@drawable/ic_hearing_aid"
+-            android:persistent="false"
+-            android:summary="@string/accessibility_hearingaid_not_connected_summary"
+-            android:title="@string/accessibility_hearingaid_title"
+-            settings:keywords="@string/keywords_hearing_aids"
+-            settings:controller="com.android.settings.accessibility.AccessibilityHearingAidPreferenceController"/>
+-
+         <Preference
+             android:fragment="com.android.settings.accessibility.AudioAdjustmentFragment"
+             android:key="audio_adjustment_preference_screen"
+diff --git a/res/xml/development_settings.xml b/res/xml/development_settings.xml
+index 9867b26c07269c49ada2e2412db73341940f3017..92dab85b6bd24a26bf51f7cfcf536db33a2872ea 100644
+--- a/res/xml/development_settings.xml
++++ b/res/xml/development_settings.xml
+@@ -308,11 +308,6 @@
+         android:title="@string/debug_networking_category"
+         android:order="400">
+ 
+-        <Preference
+-            android:key="bluetooth_development_settings"
+-            android:title="@string/bluetooth"
+-            android:fragment="com.android.settings.development.bluetooth.BluetoothDevelopmentSettingsFragment" />
+-
+         <SwitchPreferenceCompat
+             android:key="wifi_display_certification"
+             android:title="@string/wifi_display_certification"
+diff --git a/res/xml/sound_settings.xml b/res/xml/sound_settings.xml
+index 2ddbd52e2593d19ce54632047809a9831be6a220..e886002c9822ded67edf5f1d8a4f2544ee714928 100644
+--- a/res/xml/sound_settings.xml
++++ b/res/xml/sound_settings.xml
+@@ -34,15 +34,6 @@
+     <com.android.settingslib.widget.UntitledPreferenceCategory
+         android:key="volume_controls_category"
+         android:order="-160">
+-        <!-- Media output switcher -->
+-        <Preference
+-            android:key="media_output"
+-            android:title="@string/media_output_title"
+-            android:dialogTitle="@string/media_output_title"
+-            android:order="-185"
+-            settings:searchable="false"
+-            settings:controller="com.android.settings.sound.MediaOutputPreferenceController"/>
+-
+         <!-- Media volume -->
+         <com.android.settings.sound.VolumeSliderPreference
+             android:key="media_volume"
+diff --git a/src/com/android/settings/SettingsActivity.java b/src/com/android/settings/SettingsActivity.java
+index a369a9b67e1017184c49fe11b63780e6855dacb3..ffa2a5a3c971961d3aa6c832a81282ece03ba7d9 100644
+--- a/src/com/android/settings/SettingsActivity.java
++++ b/src/com/android/settings/SettingsActivity.java
+@@ -766,11 +766,6 @@ public class SettingsActivity extends SettingsBaseActivity
+                 new ComponentName(packageName, WifiSettingsActivity.class.getName()),
+                 pm.hasSystemFeature(PackageManager.FEATURE_WIFI), isAdmin) || somethingChanged;
+ 
+-        somethingChanged = setTileEnabled(changedList, new ComponentName(packageName,
+-                        Settings.BluetoothSettingsActivity.class.getName()),
+-                pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH), isAdmin)
+-                || somethingChanged;
+-
+         // Enable DataUsageSummaryActivity if the data plan feature flag is turned on otherwise
+         // enable DataPlanUsageSummaryActivity.
+         somethingChanged = setTileEnabled(changedList,
+@@ -778,12 +773,6 @@ public class SettingsActivity extends SettingsBaseActivity
+                 Utils.isBandwidthControlEnabled() /* enabled */,
+                 isAdmin) || somethingChanged;
+ 
+-        somethingChanged = setTileEnabled(changedList,
+-                new ComponentName(packageName,
+-                        Settings.ConnectedDeviceDashboardActivity.class.getName()),
+-                !UserManager.isDeviceInDemoMode(this) /* enabled */,
+-                isAdmin) || somethingChanged;
+-
+         somethingChanged = setTileEnabled(changedList, new ComponentName(packageName,
+                         Settings.PowerUsageSummaryActivity.class.getName()),
+                 mBatteryPresent, isAdmin) || somethingChanged;
+diff --git a/src/com/android/settings/accessibility/AccessibilityDetailsSettingsFragment.java b/src/com/android/settings/accessibility/AccessibilityDetailsSettingsFragment.java
+index 51e96cdf4cc0d14ff2a97c804d2b68d93a258e51..bc37977f6bc26892a590ffc719fb509edb5695c1 100644
+--- a/src/com/android/settings/accessibility/AccessibilityDetailsSettingsFragment.java
++++ b/src/com/android/settings/accessibility/AccessibilityDetailsSettingsFragment.java
+@@ -114,7 +114,8 @@ public class AccessibilityDetailsSettingsFragment extends InstrumentedFragment {
+             return new LaunchFragmentArguments(destination, /* arguments= */ null);
+         }
+ 
+-        if (ACCESSIBILITY_HEARING_AIDS_COMPONENT_NAME.equals(componentName)) {
++        if (ACCESSIBILITY_HEARING_AIDS_COMPONENT_NAME.equals(componentName)
++                && new HearingAidHelper(requireContext()).isHearingAidSupported()) {
+             final String destination = AccessibilityHearingAidsFragment.class.getName();
+             return new LaunchFragmentArguments(destination, /* arguments= */ null);
+         }
+diff --git a/src/com/android/settings/accessibility/AccessibilitySettings.java b/src/com/android/settings/accessibility/AccessibilitySettings.java
+index f16002094525fa1ac46f518c782832d09df73fd4..678cc6c04cb74f8db0d897fd1ea67e2bfc3252a6 100644
+--- a/src/com/android/settings/accessibility/AccessibilitySettings.java
++++ b/src/com/android/settings/accessibility/AccessibilitySettings.java
+@@ -190,13 +190,6 @@ public class AccessibilitySettings extends DashboardFragment implements
+         return R.string.help_uri_accessibility;
+     }
+ 
+-    @Override
+-    public void onAttach(Context context) {
+-        super.onAttach(context);
+-        use(AccessibilityHearingAidPreferenceController.class)
+-                .setFragmentManager(getFragmentManager());
+-    }
+-
+     @Override
+     public void onCreate(Bundle icicle) {
+         super.onCreate(icicle);
+diff --git a/src/com/android/settings/accessibility/HearingAidHelper.java b/src/com/android/settings/accessibility/HearingAidHelper.java
+index a2c6925d2ec4dc0a7d7b9eaf78233eec133b23e3..dbca981b250135701dfe36bb996900fa14ec892a 100644
+--- a/src/com/android/settings/accessibility/HearingAidHelper.java
++++ b/src/com/android/settings/accessibility/HearingAidHelper.java
+@@ -51,8 +51,11 @@ public class HearingAidHelper {
+     public HearingAidHelper(Context context) {
+         final LocalBluetoothManager localBluetoothManager =
+                 com.android.settings.bluetooth.Utils.getLocalBluetoothManager(context);
+-        mProfileManager = localBluetoothManager.getProfileManager();
+-        mCachedDeviceManager = localBluetoothManager.getCachedDeviceManager();
++        // A device without a Bluetooth adapter has no manager and so no hearing aid profiles.
++        mProfileManager =
++                localBluetoothManager != null ? localBluetoothManager.getProfileManager() : null;
++        mCachedDeviceManager = localBluetoothManager != null
++                ? localBluetoothManager.getCachedDeviceManager() : null;
+         mBluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
+     }
+ 
+@@ -94,9 +97,13 @@ public class HearingAidHelper {
+ 
+     /**
+      * Checks if {@link BluetoothProfile#HEARING_AID} or {@link BluetoothProfile#HAP_CLIENT}
+-     * is supported by checking system properties.
++     * is supported by checking system properties. A device without a profile manager, which is
++     * one without a Bluetooth adapter, supports neither.
+      */
+     public boolean isHearingAidSupported() {
++        if (mProfileManager == null) {
++            return false;
++        }
+         return SystemProperties.getBoolean(ASHA_PROFILE_CENTRAL_PROPERTY, false)
+                 || SystemProperties.getBoolean(HAP_PROFILE_CLIENT_PROPERTY, false);
+     }
+@@ -120,6 +127,10 @@ public class HearingAidHelper {
+      * profiles all ready.
+      */
+     public boolean isAllHearingAidRelatedProfilesReady() {
++        if (mProfileManager == null) {
++            // There are no profiles to wait for.
++            return true;
++        }
+         HearingAidProfile hearingAidProfile = mProfileManager.getHearingAidProfile();
+         if (hearingAidProfile != null && !hearingAidProfile.isProfileReady()) {
+             return false;
+diff --git a/src/com/android/settings/bluetooth/BluetoothComponentReset.java b/src/com/android/settings/bluetooth/BluetoothComponentReset.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7cdb614f5620fcfe1cd2f1fe9ce1beb6c497cda
+--- /dev/null
++++ b/src/com/android/settings/bluetooth/BluetoothComponentReset.java
+@@ -0,0 +1,63 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.settings.bluetooth;
++
++import android.content.BroadcastReceiver;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.pm.PackageManager;
++
++import com.android.settings.Settings;
++
++/**
++ * Returns the connected devices and Bluetooth pages to the state their boot gives them, once for
++ * each user after an image update.
++ *
++ * <p>The manifest disables these pages and the system configuration of a boot with Bluetooth
++ * enables them while the packages are scanned. A component state stored for a user wins over both,
++ * and earlier images stored one: an enabled page, and the shortcut left disabled by a tile rule.
++ * The platform sends this broadcast to a user once after the build fingerprint changes, before
++ * boot completed. The default state hands each page back to its boot, and nothing here stores a
++ * state, so a user's own choice made after the update is not touched by an ordinary boot.
++ */
++public class BluetoothComponentReset extends BroadcastReceiver {
++    private static final String PRE_BOOT_COMPLETED = "android.intent.action.PRE_BOOT_COMPLETED";
++    private static final String BLUETOOTH_SETTINGS_ALIAS =
++            "com.android.settings.bluetooth.BluetoothSettings";
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        if (!PRE_BOOT_COMPLETED.equals(intent.getAction())) {
++            return;
++        }
++        final PackageManager pm = context.getPackageManager();
++        final String[] names = {
++                Settings.ConnectedDeviceDashboardActivity.class.getName(),
++                Settings.AdvancedConnectedDeviceActivity.class.getName(),
++                Settings.BluetoothDashboardActivity.class.getName(),
++                Settings.BluetoothDeviceDetailActivity.class.getName(),
++                Settings.PreviouslyConnectedDeviceActivity.class.getName(),
++                BLUETOOTH_SETTINGS_ALIAS,
++                Settings.BluetoothSettingsActivity.class.getName(),
++        };
++        for (String name : names) {
++            pm.setComponentEnabledSetting(new ComponentName(context, name),
++                    PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, PackageManager.DONT_KILL_APP);
++        }
++    }
++}
+diff --git a/src/com/android/settings/bluetooth/BluetoothPairingPreferenceController.java b/src/com/android/settings/bluetooth/BluetoothPairingPreferenceController.java
+index c83558606869faad3e65730a8edf3584cb4e88aa..1fc472a9cefebbe2a06e99401b2adc199a9fc1b2 100644
+--- a/src/com/android/settings/bluetooth/BluetoothPairingPreferenceController.java
++++ b/src/com/android/settings/bluetooth/BluetoothPairingPreferenceController.java
+@@ -45,7 +45,8 @@ public class BluetoothPairingPreferenceController extends AbstractPreferenceCont
+ 
+     @Override
+     public boolean isAvailable() {
+-        return true;
++        // The Bluetooth controller of this product refuses pairing: there is nothing to pair.
++        return false;
+     }
+ 
+     @Override
+@@ -79,6 +80,7 @@ public class BluetoothPairingPreferenceController extends AbstractPreferenceCont
+         mPreference.setIcon(R.drawable.ic_add_24dp);
+         mPreference.setOrder(order);
+         mPreference.setTitle(R.string.bluetooth_pairing_pref_title);
++        mPreference.setVisible(isAvailable());
+ 
+         return mPreference;
+     }
+diff --git a/src/com/android/settings/connecteddevice/AddDevicePreferenceController.java b/src/com/android/settings/connecteddevice/AddDevicePreferenceController.java
+index fa6fa7c69b1debbbac5c8862b2941ea6a70f30db..c96816bca0bef7ad420005596ff30584368c9067 100644
+--- a/src/com/android/settings/connecteddevice/AddDevicePreferenceController.java
++++ b/src/com/android/settings/connecteddevice/AddDevicePreferenceController.java
+@@ -20,7 +20,6 @@ import android.content.BroadcastReceiver;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+-import android.content.pm.PackageManager;
+ 
+ import androidx.preference.Preference;
+ import androidx.preference.PreferenceScreen;
+@@ -78,9 +77,8 @@ public class AddDevicePreferenceController extends BasePreferenceController
+ 
+     @Override
+     public int getAvailabilityStatus() {
+-        return mContext.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+-                ? AVAILABLE
+-                : UNSUPPORTED_ON_DEVICE;
++        // The Bluetooth controller of this product refuses pairing: there is nothing to pair.
++        return UNSUPPORTED_ON_DEVICE;
+     }
+ 
+     @Override
+diff --git a/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java b/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java
+index 0d6ff75450c7f3b4b0be913be4838974df635a16..94e2df9a594c1a1e2ac65c9177f0a5ffb96ab1b9 100644
+--- a/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java
++++ b/src/com/android/settings/development/DevelopmentSettingsDashboardFragment.java
+@@ -519,8 +519,6 @@ public class DevelopmentSettingsDashboardFragment extends RestrictedDashboardFra
+         controllers.add(new LocalBackupPasswordPreferenceController(context));
+         controllers.add(new StayAwakePreferenceController(context, lifecycle));
+         controllers.add(new HdcpCheckingPreferenceController(context));
+-        controllers.add(new DefaultLaunchPreferenceController(context,
+-                "bluetooth_development_settings"));
+         controllers.add(new OemUnlockPreferenceController(context, activity, fragment));
+         controllers.add(new Enable16kPagesPreferenceController(context, fragment));
+         controllers.add(new PictureColorModePreferenceController(context, lifecycle));

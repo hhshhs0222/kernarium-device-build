@@ -38,6 +38,14 @@ done
 [ -n "$PREFIX" ] && [ -n "$MANIFEST" ] && [ -n "$DEPLOYMENT_TARGET" ] ||
 	fail "--prefix, --manifest, and --deployment-target are required"
 [ -d "$PREFIX" ] || fail "prefix is missing: $PREFIX"
+
+# dependencies/build.sh always builds the host prefix for the host, so the
+# architecture this verifier expects is the host's, not a fixed slice.
+case "$(uname -m)" in
+arm64|aarch64|arm64e) HOST_ARCH=arm64 ;;
+x86_64) HOST_ARCH=x86_64 ;;
+*) fail "unsupported host architecture: $(uname -m)" ;;
+esac
 [ ! -L "$PREFIX" ] || fail "prefix must not be a symbolic link: $PREFIX"
 [ -f "$MANIFEST" ] || fail "manifest is missing: $MANIFEST"
 command -v xcrun >/dev/null 2>&1 || fail "xcrun build tool is required"
@@ -136,7 +144,8 @@ if [ -n "$expected_trees" ]; then
 fi
 [ "$(receipt_value schema)" = 2 ] || fail "unsupported receipt schema"
 [ "$(receipt_value platform)" = macos ] || fail "prefix is not a macOS build"
-[ "$(receipt_value architecture)" = arm64 ] || fail "prefix is not arm64"
+[ "$(receipt_value architecture)" = "$HOST_ARCH" ] ||
+	fail "prefix architecture $(receipt_value architecture) is not $HOST_ARCH"
 [ "$(receipt_value linkage)" = static ] || fail "prefix is not static"
 [ "$(receipt_value deployment_target)" = "$DEPLOYMENT_TARGET" ] ||
 	fail "prefix deployment target does not match $DEPLOYMENT_TARGET"
@@ -232,7 +241,7 @@ while IFS= read -r archive; do
 	"$XCRUN_AR" -t "$archive" >/dev/null 2>&1 ||
 		fail "$archive_name is not a static archive"
 	architectures=$("$XCRUN_LIPO" -archs "$archive" 2>/dev/null || true)
-	[ "$architectures" = arm64 ] ||
+	[ "$architectures" = "$HOST_ARCH" ] ||
 		fail "$archive_name has unexpected architectures: $architectures"
 done
 
@@ -240,6 +249,9 @@ done
 # MAP_JIT memory. FEXCore reaches it through its embedder's hooks, so no
 # FEXCore archive may toggle the JIT write protection itself.
 for archive in libFEXCore.a libFEXCore_Base.a libJemallocDummy.a; do
+	# An x86-64 host skips FEXCore: it only backs the arm64-host x86-64 JIT and
+	# no iOS product links it.
+	[ -f "$PREFIX/lib/$archive" ] || continue
 	jit_imports=$("$XCRUN_NM" -u "$PREFIX/lib/$archive" 2>/dev/null) ||
 		fail "could not list the symbols $archive imports"
 	case "$jit_imports" in

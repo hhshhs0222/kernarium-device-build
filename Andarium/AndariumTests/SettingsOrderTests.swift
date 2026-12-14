@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import AndariumCore
+import AndariumCoreTestSupport
+import SwiftUI
+import Testing
+import UIKit
+@testable import Andarium
+
+/// The session's Settings starts with what a new person came for: Install APK
+/// and the file browser, in that order, above the statistics, Performance, the
+/// developer options and the diagnostics. Each keeps its own condition; what is not
+/// offered leaves the view starting with what comes next.
+@MainActor
+@Suite(.serialized)
+struct SettingsOrderTests {
+    private let host = HostDevice(
+        name: "iPhone", processorCount: 6, memory: MemoryPolicy(maximumsMiB: [4096]), freeStorageBytes: 40_000_000_000
+    )
+
+    /// The rows that stand for each section, as the view labels them, in the
+    /// order Settings draws the sections.
+    private enum Row: String, CaseIterable {
+        case install = "Install APK"
+        case files = "Internal storage"
+        case stats = "CPU"
+        case performance = "When hot"
+        case developer = "ADB over network"
+        case diagnostics = "Create bug report"
+    }
+
+    private func model(
+        capabilities: Capabilities = .device, browser: Bool = true, mode: StartMode = .normal
+    ) -> AppModel {
+        let model = AppModel(
+            guest: Guest.fresh(on: host), host: host,
+            system: SystemInfo(version: "17", release: "r2", kernel: "Linux 6.18", architecture: "arm64, 4 KiB pages", appVersion: "1"),
+            capabilities: capabilities, createRequirementBytes: 1
+        )
+        model.driver = StubDriver(plan: .normal)
+        model.refreshPlan()
+        if browser {
+            model.fileBrowser = FileBrowserModel(backend: FileBrowserModelTests.ScriptedBackend(), center: NotificationCenter())
+        }
+        model.start(mode)
+        model.finishBoot(mode == .recovery ? .recovery : .normal)
+        return model
+    }
+
+    /// An accessibility element as Settings draws it.
+    private typealias Element = (
+        label: String, value: String?, frame: CGRect, button: Bool, element: Bool, node: NSObject
+    )
+
+    private static func elements(in root: UIView) -> [Element] {
+        var found: [Element] = []
+        var seen = Set<ObjectIdentifier>()
+        func walk(_ node: NSObject, depth: Int) {
+            guard depth < 64, seen.insert(ObjectIdentifier(node)).inserted else { return }
+            if let label = node.accessibilityLabel, !label.isEmpty {
+                found.append((
+                    label, node.accessibilityValue, node.accessibilityFrame, node.accessibilityTraits.contains(.button),
+                    node.isAccessibilityElement, node))
+            }
+            var children = (node.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+            if let view = node as? UIView { children += view.subviews }
+            for child in children { walk(child, depth: depth + 1) }
+        }
+        walk(root, depth: 0)
+        return found
+    }
+
+    /// Settings drawn in a view tall enough to draw every section, for as long
+    /// as `body` runs.
+    private func hosted<Result>(
+        _ model: AppModel, _ body: (UIView) async throws -> Result
+    ) async throws -> Result {
+        let lease = try await HostWindow.take()
+        defer { lease.give() }
+        let container = UIViewController()
+        lease.window.rootViewController = container
+        let settings = UIHostingController(rootView: SessionSettingsSheet(large: true).environment(model))
+        container.addChild(settings)
+        settings.view.frame = CGRect(x: 0, y: 0, width: 390, height: 2600)
+        container.view.addSubview(settings.view)
+        settings.didMove(toParent: container)
+        defer {
+            settings.willMove(toParent: nil)
+            settings.view.removeFromSuperview()
+            settings.removeFromParent()
+        }
+        return try await body(settings.view)
+    }
+
+    /// What `view` draws once it has settled: each accessibility element with
+    /// its label, frame and whether it is a button, top to bottom.
+    private func settledElements(of view: UIView, within seconds: Int = 10) async throws -> [Element] {
+        var found: [Element] = []
+        var steady = 0
+        let deadline = ContinuousClock.now + .seconds(seconds)
+        while ContinuousClock.now < deadline, steady < 4 {
+            try await Task.sleep(for: .milliseconds(250))
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+            let elements = Self.elements(in: view).sorted { $0.frame.minY < $1.frame.minY }
+            // The view has settled when it draws the same elements four times running.
+            steady = !elements.isEmpty && elements.map(\.label) == found.map(\.label) ? steady + 1 : 0
+            found = elements
+        }
+        return found
+    }
+
+    /// What Settings draws once it has settled.
+    private func settled(of model: AppModel) async throws -> [Element] {
+        try await hosted(model) { try await settledElements(of: $0) }
+    }
+
+    /// The rows Settings draws, top to bottom.
+    private func rows(of model: AppModel) async throws -> [Row] {
+        var found: [Row] = []
+        for element in try await settled(of: model) {
+            guard let row = Row.allCases.first(where: { element.label.contains($0.rawValue) }), !found.contains(row)
+            else { continue }
+            found.append(row)
+        }
+        return found
+    }
+
+    @Test func installApkAndTheFileBrowserComeFirstInThatOrder() async throws {
+        let order = try await rows(of: model())
+        #expect(order == [.install, .files, .stats, .performance, .developer, .diagnostics], "Settings draws \(order)")
+    }
+
+    @Test func theViewStartsWithWhatIsOfferedWhenASectionIsNot() async throws {
+        var noInstall = Capabilities.device
+        noInstall.apkInstall = false
+        #expect(try await rows(of: model(capabilities: noInstall)) == [.files, .stats, .performance, .developer, .diagnostics])
+        var noFiles = Capabilities.device
+        noFiles.guestFiles = false
+        #expect(try await rows(of: model(capabilities: noFiles)) == [.install, .stats, .performance, .developer, .diagnostics])
+        // No browser available: the file browser's section is not drawn.
+        #expect(try await rows(of: model(browser: false)) == [.install, .stats, .performance, .developer, .diagnostics])
+        var neither = Capabilities.device
+        neither.apkInstall = false
+        neither.guestFiles = false
+        #expect(try await rows(of: model(capabilities: neither)) == [.stats, .performance, .developer, .diagnostics])
+    }
+
+    /// ADB over network, on, shows the command for an app on the device itself
+    /// whether or not the device has a Wi-Fi address; the computer's command
+    /// needs the address, and with none the row says so.
+    @Test func theCommandForAnAppOnTheDeviceShowsWheneverTheSwitchIsOn() async throws {
+        func labels(adb: Bool, address: String?) async throws -> [String] {
+            let model = model()
+            let driver = try #require(model.driver as? StubDriver)
+            driver.address = address
+            model.session.adb = adb
+            model.session.adbAddress = adb ? address : nil
+            return try await settled(of: model).map(\.label)
+        }
+        func has(_ labels: [String], _ text: String) -> Bool { labels.contains { $0.contains(text) } }
+        for address in ["192.0.2.23", nil] {
+            let on = try await labels(adb: true, address: address)
+            #expect(has(on, "In an app on this device, run:"), "address \(address ?? "none"): \(on)")
+            #expect(has(on, "adb connect 127.0.0.1:5555"), "address \(address ?? "none"): \(on)")
+            #expect(has(on, "On a computer on the same network, run:") == (address != nil))
+            #expect(has(on, "adb connect \(address ?? "-"):5555") == (address != nil))
+            #expect(has(on, "Only apps on this device can connect") == (address == nil))
+        }
+        let off = try await labels(adb: false, address: "192.0.2.23")
+        #expect(!has(off, "adb connect"), "the commands are shown only while the switch is on: \(off)")
+        #expect(!has(off, "In an app on this device, run:"))
+    }
+
+    /// Each command row has its own copy button: pressing one shows Copied on
+    /// that row alone, and the other still offers Copy command. The buttons
+    /// are told apart by the command each carries as its value.
+    @Test func copyingOneCommandShowsCopiedOnThatRowOnly() async throws {
+        let model = model()
+        let driver = try #require(model.driver as? StubDriver)
+        driver.address = "192.0.2.23"
+        model.session.adb = true
+        model.session.adbAddress = "192.0.2.23"
+        let onDevice = "adb connect 127.0.0.1:5555"
+        let computer = "adb connect 192.0.2.23:5555"
+        try await hosted(model) { view in
+            // Read at once: the feedback lasts 1.6 seconds, and settling takes about one.
+            @MainActor func buttons() -> [Element] {
+                Self.elements(in: view).filter { $0.button && [onDevice, computer].contains($0.value ?? "") }
+            }
+            func labels(_ buttons: [Element]) -> [String: String] {
+                Dictionary(buttons.map { ($0.value ?? "", $0.label) }, uniquingKeysWith: { _, last in last })
+            }
+            _ = try await settledElements(of: view)
+            let before = buttons()
+            #expect(labels(before) == [onDevice: "Copy command", computer: "Copy command"], "\(labels(before))")
+            let device = try #require(before.first { $0.value == onDevice })
+            #expect(device.node.accessibilityActivate(), "the press did nothing")
+            try await Task.sleep(for: .milliseconds(300))
+            let after = labels(buttons())
+            #expect(after == [onDevice: "Copied", computer: "Copy command"], "\(after)")
+            // Pressing the other one moves the feedback; it does not show on both.
+            let other = try #require(buttons().first { $0.value == computer })
+            #expect(other.node.accessibilityActivate())
+            try await Task.sleep(for: .milliseconds(300))
+            let moved = labels(buttons())
+            #expect(moved == [onDevice: "Copy command", computer: "Copied"], "\(moved)")
+            // And it ends by itself.
+            try await Task.sleep(for: .seconds(2))
+            let ended = labels(buttons())
+            #expect(ended == [onDevice: "Copy command", computer: "Copy command"], "\(ended)")
+        }
+    }
+
+    /// Recovery runs no adb: neither section, nor the developer options and
+    /// the diagnostics, are offered, as before.
+    @Test func recoveryOffersNoneOfThem() async throws {
+        let order = try await rows(of: model(mode: .recovery))
+        #expect(order == [.stats], "Settings draws \(order)")
+    }
+
+    // MARK: Performance
+
+    private let cools = "Games run at a lower frame rate while this device is hot."
+    private let warning =
+        "This device gets hotter, the battery drains faster, and iOS may close Andarium."
+    private let hotLimited = "This device is hot. The frame rate is limited until it cools."
+    private let hotUnlimited = "This device is hot. The frame rate is not limited."
+
+    /// The footnote of Performance in its four states, in the English the
+    /// suite runs in: what the limit does while it is on, the warning while it
+    /// is off, and while the device is held hot (the heat is stated to the
+    /// model, no device is heated) what is happening to the frame rate.
+    @Test func theFootnoteSaysWhatTheLimitDoesAndWarnsWhileItIsOff() async throws {
+        let on = model()
+        let limited = try await settled(of: on).map(\.label)
+        #expect(limited.contains(cools), "limit on: \(limited)")
+        #expect(!limited.contains(warning))
+
+        let off = model()
+        off.setHeatLimit(false)
+        let unlimited = try await settled(of: off).map(\.label)
+        #expect(unlimited.contains(warning), "limit off: \(unlimited)")
+        #expect(!unlimited.contains(cools))
+    }
+
+    @Test func whileTheDeviceIsHeldHotTheFootnoteSaysWhatTheFrameRateIs() async throws {
+        let on = model()
+        on.deviceHeatChanged(hot: true)
+        let limited = try await settled(of: on).map(\.label)
+        #expect(limited.contains(hotLimited), "hot, limit on: \(limited)")
+        #expect(!limited.contains(cools) && !limited.contains(warning))
+
+        let off = model()
+        off.setHeatLimit(false)
+        off.deviceHeatChanged(hot: true)
+        let unlimited = try await settled(of: off).map(\.label)
+        #expect(unlimited.contains(hotUnlimited), "hot, limit off: \(unlimited)")
+        #expect(unlimited.contains(warning), "the warning stays while the limit is off and the device is hot")
+        #expect(!unlimited.contains(hotLimited))
+    }
+
+    /// "120 Hz" is on Home, in Performance (`HomePerformanceTests`), so that
+    /// the guest's configuration is in one place: Settings, which a run opens,
+    /// has no row of it on any screen, and its footnote is gone with it.
+    @Test func settingsHasNoHundredAndTwentyHertzRowOnAnyScreen() async throws {
+        for maximum in [60, 120] {
+            let model = model()
+            model.screenDidChange(nativeScale: 3, maximumFramesPerSecond: maximum)
+            let labels = try await settled(of: model).map(\.label)
+            #expect(labels.contains("When hot"), "Performance is still there at \(maximum) Hz: \(labels)")
+            #expect(
+                !labels.contains { $0.hasPrefix("120 Hz") || $0.contains("Smoother motion") },
+                "Settings still has the 120 Hz row at \(maximum) Hz: \(labels)")
+        }
+    }
+
+    /// The Location switch is on Home, between runs and in a run alike: the
+    /// session's Settings has no row of it, not while Android asks for the
+    /// location either (the notice over the session has the Turn On).
+    @Test func settingsHasNoLocationRowEvenWhileAndroidAsksForTheLocation() async throws {
+        let model = model()
+        model.locationReceiverChanged(true)
+        #expect(model.locationBanner == .off, "Android is asking and the host does not answer")
+        let labels = try await settled(of: model).map(\.label)
+        #expect(labels.contains("When hot"), "Settings is drawn: \(labels)")
+        #expect(
+            !labels.contains { $0.hasPrefix("Location") || $0 == "Capabilities" || $0.contains("asking for the location") },
+            "Settings has a Location row: \(labels)")
+    }
+
+    /// The side keys' row is one stop for VoiceOver: the slider, which carries
+    /// the row's title and its value; the line above it adds no second stop.
+    /// Settings is hosted twice, because a hide that holds the first time must
+    /// hold when the sheet is hosted again, as it is every time Settings opens.
+    @Test func theSideKeysRowIsOneStopThatCarriesItsTitleAndValue() async throws {
+        let title = "Side keys opacity when idle"
+        let model = model()
+        model.sideKeysIdleOpacity = 0.4
+        for hosting in 1...2 {
+            let elements = try await settled(of: model)
+            let named = elements.filter { $0.label == title }
+            let stops = named.filter(\.element)
+            #expect(stops.count == 1, "hosting \(hosting): the row has \(stops.count) stops: \(named)")
+            #expect(stops.first?.value == "40%", "hosting \(hosting)")
+            #expect(
+                !elements.contains { $0.element && $0.label == "40%" },
+                "hosting \(hosting): the value is a stop of its own: \(elements)")
+        }
+    }
+
+    @Test func theRowReadsItsNameAndItsValueAndFollowsTheChoice() async throws {
+        let model = model()
+        let on = try await settled(of: model)
+        let row = try #require(on.first { $0.label == "When hot" }, "no When hot row")
+        #expect(row.value == "Limit frame rate", "the row says \(row.value ?? "nothing")")
+        model.setHeatLimit(false)
+        let off = try await settled(of: model)
+        let after = try #require(off.first { $0.label == "When hot" })
+        #expect(after.value == "Full frame rate", "the row says \(after.value ?? "nothing")")
+    }
+}

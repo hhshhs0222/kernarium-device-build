@@ -353,8 +353,8 @@ python = ['$PYTHON']
 
 [host_machine]
 system = '$EPOXY_SYSTEM'
-cpu_family = '$NATIVE_CPU_FAMILY'
-cpu = '$NATIVE_ARCH'
+cpu_family = 'aarch64'
+cpu = 'arm64'
 endian = 'little'
 EOF
 

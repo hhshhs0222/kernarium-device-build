@@ -1,0 +1,2667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Wed, 2 Sep 2026 09:53:06 +0900
+Subject: [PATCH] arm64: add i386 userspace task support
+
+Add the complete i386 process ABI to the dedicated x86-family UML slice: ELF loading, task and register mode, signal frames, TLS, ptrace register layout, restart handling, and compat structure translation.
+
+Generate the i386 dispatch table from the canonical Linux 6.18 syscall specification, retaining slice-owned adapters where x86 ABI layouts or argument order differ, and dispatch long-mode INT 0x80 through it. Keep this isolated from normal arm64 and Android configurations.
+---
+ arch/Kconfig                                |   4 +
+ arch/arm64/um/Kconfig                       |  16 +-
+ arch/arm64/um/Makefile                      |  11 +-
+ arch/arm64/um/asm/compat-abi.h              |  66 ++-
+ arch/arm64/um/asm/elf.h                     |  80 ++-
+ arch/arm64/um/asm/processor.h               |  11 +
+ arch/arm64/um/asm/ptrace.h                  |   6 +
+ arch/arm64/um/asm/seccomp.h                 |  42 ++
+ arch/arm64/um/asm/syscall.h                 |  17 +-
+ arch/arm64/um/asm/unistd.h                  |  13 +
+ arch/arm64/um/asm/user.h                    |  27 +
+ arch/arm64/um/mmap.c                        |   9 +
+ arch/arm64/um/ptrace.c                      |  96 ++++
+ arch/arm64/um/shared/sysdep/ptrace.h        |  15 +
+ arch/arm64/um/signal.c                      | 516 ++++++++++++++++-
+ arch/arm64/um/tls.c                         |   3 +
+ arch/arm64/um/x86_32.h                      |   9 +
+ arch/arm64/um/x86_32_syscalls.c             | 580 ++++++++++++++++++++
+ arch/arm64/um/x86_64_syscalls.c             | 198 ++-----
+ arch/arm64/um/x86_syscall_abi.h             |  76 +++
+ arch/arm64/um/x86_syscall_tables.c          |  50 ++
+ arch/um/include/asm/compat.h                |  11 +
+ arch/um/include/asm/thread_info.h           |   6 +
+ arch/um/include/shared/kern_util.h          |   1 +
+ arch/um/include/uapi/asm/fcntl.h            |   8 +
+ arch/um/include/uapi/asm/signal.h           |  12 +
+ arch/um/kernel/ptrace.c                     |   9 +
+ arch/um/kernel/skas/process.c               |   9 +
+ arch/um/kernel/skas/syscall.c               |  10 +-
+ arch/um/os-Darwin/skas/process.c            |   4 +
+ include/linux/syscall_user_dispatch.h       |   8 +-
+ include/linux/syscall_user_dispatch_types.h |   2 +-
+ kernel/entry/Makefile                       |   3 +-
+ net/ethtool/ioctl.c                         |   1 +
+ 34 files changed, 1740 insertions(+), 189 deletions(-)
+ create mode 100644 arch/arm64/um/asm/seccomp.h
+ create mode 100644 arch/arm64/um/x86_32.h
+ create mode 100644 arch/arm64/um/x86_32_syscalls.c
+ create mode 100644 arch/arm64/um/x86_syscall_abi.h
+ create mode 100644 arch/um/include/uapi/asm/fcntl.h
+ create mode 100644 arch/um/include/uapi/asm/signal.h
+
+diff --git a/arch/Kconfig b/arch/Kconfig
+index ee9fd0150f487c491d1ffa0637a004832481de8b..89a196845065fdd863ca5d0e4f5a7baaf3f66503 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -105,9 +105,13 @@ config HOTPLUG_PARALLEL
+ config GENERIC_IRQ_ENTRY
+ 	bool
+ 
++config SYSCALL_USER_DISPATCH
++	bool
++
+ config GENERIC_SYSCALL
+ 	bool
+ 	depends on GENERIC_IRQ_ENTRY
++	select SYSCALL_USER_DISPATCH
+ 
+ config GENERIC_ENTRY
+ 	bool
+diff --git a/arch/arm64/um/Kconfig b/arch/arm64/um/Kconfig
+index fc4b11b5702854b92f7a626abd660ac53bc08788..dae21a2e5fb54c3d56a9421012707c15ee82f300 100644
+--- a/arch/arm64/um/Kconfig
++++ b/arch/arm64/um/Kconfig
+@@ -31,12 +31,20 @@ config UML_ARM64_SME
+ config UML_X86_64_USERSPACE_ONLY
+ 	bool "Run x86-64 userspace exclusively"
+ 	depends on PAGE_SIZE_4KB
++	select ARCH_WANT_OLD_COMPAT_IPC
++	select COMPAT_OLD_SIGACTION
++	select OLD_SIGSUSPEND3
++	select SGETMASK_SYSCALL
++	select SYSCALL_USER_DISPATCH
+ 	select UML_DARWIN_MM_SHARED
+ 	help
+ 	  Build the dedicated Darwin UML compatibility slice whose kernel
+-	  remains arm64.  Every userspace task uses the Linux x86-64 ABI, and
+-	  arm64 userspace executables are rejected.  This slice requires 4 KiB
+-	  guest pages and must not be selected by a native arm64 slice.
++	  remains arm64.  Userspace uses the Linux x86 family ABI, while arm64
++	  userspace executables are rejected.  This slice requires 4 KiB guest
++	  pages and must not be selected by a native arm64 slice.
++
++config COMPAT_FOR_U64_ALIGNMENT
++	def_bool UML_X86_64_USERSPACE_ONLY
+ 
+ # Every arm64 task may run AArch32 code (armhf and Android's armeabi-v7a) as
+ # arm64 Linux's COMPAT does, once the host's engine implements it.  Until
+@@ -53,7 +61,7 @@ config UML_ARM64_AARCH32
+ 	select OLD_SIGSUSPEND3
+ 
+ config COMPAT
+-	def_bool UML_ARM64_AARCH32
++	def_bool UML_ARM64_AARCH32 || UML_X86_64_USERSPACE_ONLY
+ 
+ # The AArch64 tagged-address ABI of arm64 Linux's ARM64_TAGGED_ADDR_ABI:
+ # PR_SET_TAGGED_ADDR_CTRL, NT_ARM_TAGGED_ADDR_CTRL and the
+diff --git a/arch/arm64/um/Makefile b/arch/arm64/um/Makefile
+index 3e3d617851f7c6299fd5402158d87c6d38fa4b9f..6d9c1245ee1ca713ceb2bd08499565278074fab2 100644
+--- a/arch/arm64/um/Makefile
++++ b/arch/arm64/um/Makefile
+@@ -8,22 +8,29 @@ obj-$(CONFIG_UML_ARM64_TAGGED_ADDR_ABI) += tagged_addr.o
+ obj-$(CONFIG_UML_ARM64_VDSO) += vdso/
+ obj-$(CONFIG_UML_ARM64_AARCH32) += aarch32.o aarch32_pages.o \
+ 	armv8_deprecated.o ptrace32.o signal32.o sys32.o sys_compat.o
++obj-$(CONFIG_COMPAT) += x86_32_syscalls.o
+ obj-$(CONFIG_UML_X86_64_USERSPACE_ONLY) += x86_syscall_tables.o
+ 
+ x86-syscalltbl := $(srctree)/scripts/syscalltbl.sh
++x86-syscall-32 := $(srctree)/arch/x86/entry/syscalls/syscall_32.tbl
+ x86-syscall-64 := $(srctree)/arch/x86/entry/syscalls/syscall_64.tbl
+ 
+ quiet_cmd_x86_systbl = X86SYSTBL $@
+       cmd_x86_systbl = $(CONFIG_SHELL) $(x86-syscalltbl) \
+ 		--abis $(abis) $< $@
+ 
++$(obj)/x86_syscalls_32.h: abis := i386
++$(obj)/x86_syscalls_32.h: $(x86-syscall-32) $(x86-syscalltbl) FORCE
++	$(call if_changed,x86_systbl)
++
+ $(obj)/x86_syscalls_64.h: abis := common,64
+ $(obj)/x86_syscalls_64.h: $(x86-syscall-64) $(x86-syscalltbl) FORCE
+ 	$(call if_changed,x86_systbl)
+ 
+-$(obj)/x86_syscall_tables.o: $(obj)/x86_syscalls_64.h
++$(obj)/x86_syscall_tables.o: $(obj)/x86_syscalls_32.h \
++	$(obj)/x86_syscalls_64.h
+ 
+-targets += x86_syscalls_64.h
++targets += x86_syscalls_32.h x86_syscalls_64.h
+ 
+ # The emulation tracepoint is arm64 Linux's own.
+ CFLAGS_armv8_deprecated.o := -I$(srctree)/arch/arm64/kernel
+diff --git a/arch/arm64/um/asm/compat-abi.h b/arch/arm64/um/asm/compat-abi.h
+index 2b50984d56d48945c5485c230fdf7348b6963e33..6fd5df2e757ef1b0e51b8bd1e312e73dc5c206d2 100644
+--- a/arch/arm64/um/asm/compat-abi.h
++++ b/arch/arm64/um/asm/compat-abi.h
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+- * The 32-bit ABI types of an AArch32 task, from arch/arm64/include/asm/compat.h.
++ * The 32-bit ABI types of a compat task: an i386 task's in the x86-64 slice,
++ * otherwise an AArch32 task's, from arch/arm64/include/asm/compat.h.
+  *
+  * Copyright (C) 2012 ARM Ltd.
+  */
+@@ -9,6 +10,67 @@
+ 
+ #include <linux/types.h>
+ 
++#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++/* An i386 task's 32-bit types, from arch/x86/include/asm/compat.h. */
++#define compat_mode_t compat_mode_t
++typedef u16		compat_mode_t;
++
++#define __compat_uid_t	__compat_uid_t
++typedef u16		__compat_uid_t;
++typedef u16		__compat_gid_t;
++
++#define compat_dev_t	compat_dev_t
++typedef u16		compat_dev_t;
++
++#define compat_ipc_pid_t compat_ipc_pid_t
++typedef u16		compat_ipc_pid_t;
++
++#define compat_statfs	compat_statfs
++
++#include <asm-generic/compat.h>
++
++#define COMPAT_UTS_MACHINE	"i686\0\0"
++
++typedef u16		compat_nlink_t;
++
++struct compat_stat {
++	u32		st_dev;
++	compat_ino_t	st_ino;
++	compat_mode_t	st_mode;
++	compat_nlink_t	st_nlink;
++	__compat_uid_t	st_uid;
++	__compat_gid_t	st_gid;
++	u32		st_rdev;
++	u32		st_size;
++	u32		st_blksize;
++	u32		st_blocks;
++	u32		st_atime;
++	u32		st_atime_nsec;
++	u32		st_mtime;
++	u32		st_mtime_nsec;
++	u32		st_ctime;
++	u32		st_ctime_nsec;
++	u32		__unused4;
++	u32		__unused5;
++};
++
++#define __ARCH_NEED_COMPAT_FLOCK64_PACKED
++
++struct compat_statfs {
++	int		f_type;
++	int		f_bsize;
++	int		f_blocks;
++	int		f_bfree;
++	int		f_bavail;
++	int		f_files;
++	int		f_ffree;
++	compat_fsid_t	f_fsid;
++	int		f_namelen;
++	int		f_frsize;
++	int		f_flags;
++	int		f_spare[4];
++};
++#else
+ #define compat_mode_t compat_mode_t
+ typedef u16		compat_mode_t;
+ 
+@@ -65,4 +127,6 @@ struct compat_statfs {
+ 	int		f_spare[4];
+ };
+ 
++#endif /* CONFIG_UML_X86_64_USERSPACE_ONLY */
++
+ #endif
+diff --git a/arch/arm64/um/asm/elf.h b/arch/arm64/um/asm/elf.h
+index 3bfa08cbdb8451ae06f112a645439aa7fccbdbf6..171f0559dc68a7c4cf56c1f95f9025a0d68b3847 100644
+--- a/arch/arm64/um/asm/elf.h
++++ b/arch/arm64/um/asm/elf.h
+@@ -32,8 +32,8 @@
+ #define ELF_HWCAP2 0
+ #define ELF_EXEC_PAGESIZE PAGE_SIZE
+ #define ELF_ET_DYN_BASE (TASK_SIZE * 2 / 3)
+-#ifdef CONFIG_UML_ARM64_AARCH32
+-/* 8 MiB of VA for an AArch32 task's stack, 1 GiB for an AArch64 one. */
++#ifdef CONFIG_COMPAT
++/* 8 MiB of VA for a 32-bit task's stack, 1 GiB for a 64-bit one. */
+ #define STACK_RND_MASK \
+ 	(test_thread_flag(TIF_32BIT) ? 0x7ff >> (PAGE_SHIFT - 12) : \
+ 	 0x3ffff >> (PAGE_SHIFT - 12))
+@@ -41,7 +41,10 @@
+ #define STACK_RND_MASK (0x3ffff >> (PAGE_SHIFT - 12))
+ #endif
+ 
+-#define elf_check_arch(header) ((header)->e_machine == EM_X86_64)
++#define elf_check_arch(header) \
++	((header)->e_machine == EM_X86_64 && \
++	 (header)->e_ident[EI_CLASS] == ELFCLASS64 && \
++	 (header)->e_ident[EI_DATA] == ELFDATA2LSB)
+ 
+ /* x86-64 starts a task with the flat 64-bit code and stack selectors and
+  * with RFLAGS IF and bit 1, as Linux's start_thread(); the data selectors
+@@ -65,6 +68,77 @@
+ } while (0)
+ #endif
+ 
++#ifdef CONFIG_COMPAT
++#define COMPAT_ELF_PLATFORM "i686"
++#define COMPAT_ELF_ET_DYN_BASE 0x00400000UL
++
++extern void start_thread(struct pt_regs *regs, unsigned long entry,
++			 unsigned long stack);
++
++#define compat_elf_check_arch(header) \
++	((header)->e_machine == EM_386 && \
++	 (header)->e_ident[EI_CLASS] == ELFCLASS32 && \
++	 (header)->e_ident[EI_DATA] == ELFDATA2LSB)
++
++static inline void uml_x86_32_elf_init(struct pt_regs *regs)
++{
++	struct uml_pt_regs *guest = &regs->regs;
++	unsigned int index;
++
++	/* An i386 task starts with no TLS descriptors. */
++	for (index = 0; index < sizeof(guest->compat_tls) /
++			sizeof(guest->compat_tls[0]); ++index)
++		guest->compat_tls[index][0] = guest->compat_tls[index][1] = 0;
++	UPT_X86_64(guest, UML_X86_64_RBX) = 0;
++	UPT_X86_64(guest, UML_X86_64_RCX) = 0;
++	UPT_X86_64(guest, UML_X86_64_RDX) = 0;
++	UPT_X86_64(guest, UML_X86_64_RSI) = 0;
++	UPT_X86_64(guest, UML_X86_64_RDI) = 0;
++	UPT_X86_64(guest, UML_X86_64_RBP) = 0;
++	UPT_X86_64(guest, UML_X86_64_R8) = 0;
++	UPT_X86_64(guest, UML_X86_64_R9) = 0;
++	UPT_X86_64(guest, UML_X86_64_R10) = 0;
++	UPT_X86_64(guest, UML_X86_64_R11) = 0;
++	UPT_X86_64(guest, UML_X86_64_R12) = 0;
++	UPT_X86_64(guest, UML_X86_64_R13) = 0;
++	UPT_X86_64(guest, UML_X86_64_R14) = 0;
++	UPT_X86_64(guest, UML_X86_64_R15) = 0;
++	UPT_X86_64_FS_BASE(guest) = 0;
++	UPT_X86_64_GS_BASE(guest) = 0;
++	UPT_X86_64_RFLAGS(guest) = UML_X86_RFLAGS_INITIAL;
++	upt_x86_64_set_segment_selector(guest, 0, 0x2b);
++	upt_x86_64_set_segment_selector(guest, 1, 0x23);
++	upt_x86_64_set_segment_selector(guest, 2, 0x2b);
++	upt_x86_64_set_segment_selector(guest, 3, 0x2b);
++	upt_x86_64_set_segment_selector(guest, 4, 0);
++	upt_x86_64_set_segment_selector(guest, 5, 0);
++}
++
++#define COMPAT_ELF_PLAT_INIT(regs, load_address) \
++	uml_x86_32_elf_init(regs)
++
++static inline void uml_x86_32_start_thread(struct pt_regs *regs,
++					    unsigned long entry,
++					    unsigned long stack)
++{
++	start_thread(regs, (u32)entry, (u32)stack);
++	upt_x86_64_set_segment_selector(&regs->regs, 1, 0x23);
++	upt_x86_64_set_segment_selector(&regs->regs, 2, 0x2b);
++}
++
++#define COMPAT_START_THREAD(executable, regs, entry, stack) \
++	uml_x86_32_start_thread(regs, entry, stack)
++
++#define COMPAT_SET_PERSONALITY(executable) do { \
++	set_thread_flag(TIF_32BIT); \
++	current->personality &= ~READ_IMPLIES_EXEC; \
++} while (0)
++
++#define COMPAT_ELF_NGREG 17
++typedef unsigned int compat_elf_greg_t;
++typedef compat_elf_greg_t compat_elf_gregset_t[COMPAT_ELF_NGREG];
++#endif
++
+ typedef unsigned long elf_greg_t;
+ #define ELF_NGREG 27
+ typedef elf_greg_t elf_gregset_t[ELF_NGREG];
+diff --git a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
+index 67a7fc597878391b267036cfcf1de5f97e8d9e4f..d070ff929a9f79d3d086df7ec6ed26180a193c69 100644
+--- a/arch/arm64/um/asm/processor.h
++++ b/arch/arm64/um/asm/processor.h
+@@ -100,6 +100,17 @@ static __always_inline void cpu_relax(void)
+ #endif
+ 
+ #ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++/*
++ * An i386 task's address space, as x86's: the top 8 KiB of 4 GiB belong to
++ * the kernel, the stack ends two pages below that, and the legacy mmap area
++ * starts a third of the way up.
++ */
++#define UML_X86_32_TASK_SIZE		0xffffe000UL
++#define UML_COMPAT_TASK_SIZE		UML_X86_32_TASK_SIZE
++#define UML_COMPAT_STACK_TOP		(UML_X86_32_TASK_SIZE - 2 * PAGE_SIZE)
++#define UML_COMPAT_TASK_UNMAPPED_BASE \
++	PAGE_ALIGN(UML_X86_32_TASK_SIZE / 3)
++
+ extern int uml_x86_64_get_tsc_mode(unsigned long address);
+ extern int uml_x86_64_set_tsc_mode(unsigned int mode);
+ 
+diff --git a/arch/arm64/um/asm/ptrace.h b/arch/arm64/um/asm/ptrace.h
+index b132ad664ae559e1adf5bf0f63d65c7b55eea115..50bb312cff0f0d9e22d268238c92cc5e6aa1a5be 100644
+--- a/arch/arm64/um/asm/ptrace.h
++++ b/arch/arm64/um/asm/ptrace.h
+@@ -22,6 +22,12 @@ enum {
+ #define PT_REGS_ORIG_SYSCALL(state) ((state)->regs.orig_x0)
+ #define PT_REGS_SYSCALL_RET(state) UPT_SYSCALL_RETURN(&(state)->regs)
+ 
++#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++/* restart_syscall is syscall 0 for i386 and 219 for x86-64. */
++#define PT_REGS_RESTART_SYSCALL_NR(state) \
++	(UPT_X86_64_COMPAT_SYSCALL(&(state)->regs) ? 0 : 219)
++#endif
++
+ #define PT_REGS_SET_SYSCALL_RETURN(state, result) \
+ 	(PT_REGS_SYSCALL_RET(state) = (result))
+ 
+diff --git a/arch/arm64/um/asm/seccomp.h b/arch/arm64/um/asm/seccomp.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a18146580cafbf787d4480fc359077713feccde
+--- /dev/null
++++ b/arch/arm64/um/asm/seccomp.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_UM_ARM64_SECCOMP_H
++#define _ASM_UM_ARM64_SECCOMP_H
++
++#include <asm/unistd.h>
++
++#define __NR_seccomp_read 0
++#define __NR_seccomp_write 1
++#define __NR_seccomp_exit 60
++#define __NR_seccomp_sigreturn 15
++
++#ifdef CONFIG_COMPAT
++#define __NR_seccomp_read_32 3
++#define __NR_seccomp_write_32 4
++#define __NR_seccomp_exit_32 1
++#define __NR_seccomp_sigreturn_32 119
++#endif
++
++#define SECCOMP_ARCH_NATIVE AUDIT_ARCH_X86_64
++#define SECCOMP_ARCH_NATIVE_NR NR_syscalls
++#define SECCOMP_ARCH_NATIVE_NAME "x86_64"
++#ifdef CONFIG_COMPAT
++#define SECCOMP_ARCH_COMPAT AUDIT_ARCH_I386
++#define SECCOMP_ARCH_COMPAT_NR UML_X86_32_NR_SYSCALLS
++#define SECCOMP_ARCH_COMPAT_NAME "ia32"
++
++static inline const int *get_compat_mode1_syscalls(void)
++{
++	static const int mode1_syscalls_32[] = {
++		__NR_seccomp_read_32,
++		__NR_seccomp_write_32,
++		__NR_seccomp_exit_32,
++		__NR_seccomp_sigreturn_32,
++		-1,
++	};
++
++	return mode1_syscalls_32;
++}
++#define get_compat_mode1_syscalls get_compat_mode1_syscalls
++#endif
++
++#endif
+diff --git a/arch/arm64/um/asm/syscall.h b/arch/arm64/um/asm/syscall.h
+index 4b693f9c17a44cf36913cf91ca080661b5efe504..cb86e2e833d370030817b0a0b358733af0eb917f 100644
+--- a/arch/arm64/um/asm/syscall.h
++++ b/arch/arm64/um/asm/syscall.h
+@@ -15,25 +15,32 @@ extern const sys_call_ptr_t sys_call_table[];
+  * and compat tasks, the i386 table. handle_syscall() picks them with these.
+  */
+ #define UML_SYSCALL_TABLE(r) \
+-	(UPT_X86_64_COMPAT_SYSCALL(r) ? sys_call_table : \
++	(UPT_X86_64_COMPAT_SYSCALL(r) ? uml_x86_32_sys_call_table : \
+ 	 uml_x86_64_sys_call_table)
+ #define UML_SYSCALL_COUNT(r) \
+-	(UPT_X86_64_COMPAT_SYSCALL(r) ? __NR_syscalls : UML_X86_64_NR_SYSCALLS)
++	(UPT_X86_64_COMPAT_SYSCALL(r) ? UML_X86_32_NR_SYSCALLS : \
++	 UML_X86_64_NR_SYSCALLS)
+ #define UML_SYSCALL_SCHED_YIELD(r) \
+-	(UPT_X86_64_COMPAT_SYSCALL(r) ? __NR_sched_yield : 24)
++	(UPT_X86_64_COMPAT_SYSCALL(r) ? 158 : 24)
+ #define UML_SYSCALL_OUT_OF_TABLE(r, nr) (-ENOSYS)
+ 
+ static inline int syscall_get_arch(struct task_struct *task)
+ {
+ 	struct uml_pt_regs *regs = &task->thread.regs.regs;
+ 
+-	if (UPT_X86_64_COMPAT_SYSCALL(regs))
++	if (test_tsk_thread_flag(task, TIF_32BIT) ||
++	    UPT_X86_64_COMPAT_SYSCALL(regs))
+ 		return AUDIT_ARCH_I386;
+ 	return AUDIT_ARCH_X86_64;
+ }
+ 
++static inline bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs)
++{
++	return false;
++}
++
++extern const sys_call_ptr_t uml_x86_32_sys_call_table[];
+ extern const sys_call_ptr_t uml_x86_64_sys_call_table[];
+-int uml_x86_32_syscall_number(int syscall);
+ int uml_x86_64_special_syscall(struct uml_pt_regs *regs, long *result);
+ long uml_x86_64_arch_prctl(struct uml_pt_regs *regs);
+ long uml_x86_64_fixup_uname(struct uml_pt_regs *regs, long result);
+diff --git a/arch/arm64/um/asm/unistd.h b/arch/arm64/um/asm/unistd.h
+index aae92d57f7410f6408f0acbc9675069ac15d9a03..1e1745333be41476d2a55725167db0f0a5e8274e 100644
+--- a/arch/arm64/um/asm/unistd.h
++++ b/arch/arm64/um/asm/unistd.h
+@@ -2,13 +2,25 @@
+ #ifndef _ASM_UM_ARM64_UNISTD_H
+ #define _ASM_UM_ARM64_UNISTD_H
+ 
++#define __ARCH_WANT_COMPAT_STAT
+ #define __ARCH_WANT_SYS_FORK
+ #define __ARCH_WANT_SYS_GETPGRP
+ #define __ARCH_WANT_SYS_CLONE
++#define __ARCH_WANT_SYS_NICE
++#define __ARCH_WANT_SYS_OLD_GETRLIMIT
++#define __ARCH_WANT_SYS_OLD_SELECT
++#define __ARCH_WANT_SYS_OLD_UNAME
++#define __ARCH_WANT_SYS_OLDUMOUNT
+ #define __ARCH_WANT_SYS_PAUSE
++#define __ARCH_WANT_SYS_SIGNAL
++#define __ARCH_WANT_SYS_SIGPENDING
++#define __ARCH_WANT_SYS_SIGPROCMASK
+ #define __ARCH_WANT_SYS_TIME
++#define __ARCH_WANT_SYS_TIME32
+ #define __ARCH_WANT_SYS_UTIME
++#define __ARCH_WANT_SYS_UTIME32
+ #define __ARCH_WANT_SYS_VFORK
++#define __ARCH_WANT_SYS_WAITPID
+ #define __ARCH_WANT_NEW_STAT
+ 
+ #ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+@@ -28,6 +40,7 @@
+  * 6.18 x86 tables.  Keep these bounds synchronized with those generated
+  * tables; an out-of-range generated initializer makes the build fail.
+  */
++#define UML_X86_32_NR_SYSCALLS 470
+ #define UML_X86_64_NR_SYSCALLS 470
+ 
+ #endif
+diff --git a/arch/arm64/um/asm/user.h b/arch/arm64/um/asm/user.h
+index df4bc4b93f2e4bf46d06cc7b4e17350d27673ae6..c7e2d98d504185a16c1bba37298b4f60497011a2 100644
+--- a/arch/arm64/um/asm/user.h
++++ b/arch/arm64/um/asm/user.h
+@@ -32,4 +32,31 @@ struct user_regs_struct {
+ 	unsigned long gs;
+ };
+ 
++/* SVR4 i386 ptrace/core register layout. */
++struct uml_x86_32_user_regs {
++	__u32 ebx;
++	__u32 ecx;
++	__u32 edx;
++	__u32 esi;
++	__u32 edi;
++	__u32 ebp;
++	__u32 eax;
++	unsigned short ds;
++	unsigned short __ds;
++	unsigned short es;
++	unsigned short __es;
++	unsigned short fs;
++	unsigned short __fs;
++	unsigned short gs;
++	unsigned short __gs;
++	__u32 orig_eax;
++	__u32 eip;
++	unsigned short cs;
++	unsigned short __cs;
++	__u32 eflags;
++	__u32 esp;
++	unsigned short ss;
++	unsigned short __ss;
++};
++
+ #endif
+diff --git a/arch/arm64/um/mmap.c b/arch/arm64/um/mmap.c
+index d840d7887265609d58cfe47450ce8a3fd792054e..038a19097ba9f5a3be393058c13bcf34d2066efd 100644
+--- a/arch/arm64/um/mmap.c
++++ b/arch/arm64/um/mmap.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ 
+ #include <linux/errno.h>
++#include <linux/compat.h>
+ #include <linux/hugetlb.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+@@ -67,6 +68,10 @@ arch_get_unmapped_area(struct file *filp, unsigned long addr,
+ 		       unsigned long flags, vm_flags_t vm_flags)
+ {
+ 	addr = uml_darwin_mmap_hint(addr, len, flags);
++	if (is_compat_task())
++		return generic_get_unmapped_area(filp, addr, len, pgoff, flags,
++					 vm_flags);
++
+ 	if (flags & MAP_32BIT)
+ 		return uml_x86_64_get_unmapped_area_32bit(filp, addr, len, flags,
+ 						     vm_flags);
+@@ -87,6 +92,10 @@ arch_get_unmapped_area_topdown(struct file *filp, unsigned long addr,
+ 	unsigned long result;
+ 
+ 	addr = uml_darwin_mmap_hint(addr, len, flags);
++	if (is_compat_task())
++		return generic_get_unmapped_area_topdown(filp, addr, len, pgoff,
++						 flags, vm_flags);
++
+ 	if (flags & MAP_32BIT)
+ 		return uml_x86_64_get_unmapped_area_32bit(filp, addr, len, flags,
+ 						     vm_flags);
+diff --git a/arch/arm64/um/ptrace.c b/arch/arm64/um/ptrace.c
+index 9b5193e03c41bc20f551bb236f9d96f70ed2926c..e8d509dab1e4e87fe0d4d9db8e065385d5be54b9 100644
+--- a/arch/arm64/um/ptrace.c
++++ b/arch/arm64/um/ptrace.c
+@@ -85,6 +85,55 @@ static void set_user_regs(struct uml_pt_regs *guest,
+ 	upt_x86_64_set_segment_selector(guest, 5, regs->gs);
+ }
+ 
++static void get_user_regs32(const struct uml_pt_regs *guest,
++			    struct uml_x86_32_user_regs *regs)
++{
++	memset(regs, 0, sizeof(*regs));
++	regs->ebx = UPT_X86_64(guest, UML_X86_64_RBX);
++	regs->ecx = UPT_X86_64(guest, UML_X86_64_RCX);
++	regs->edx = UPT_X86_64(guest, UML_X86_64_RDX);
++	regs->esi = UPT_X86_64(guest, UML_X86_64_RSI);
++	regs->edi = UPT_X86_64(guest, UML_X86_64_RDI);
++	regs->ebp = UPT_X86_64(guest, UML_X86_64_RBP);
++	regs->eax = UPT_X86_64(guest, UML_X86_64_RAX);
++	regs->ds = upt_x86_64_segment_selector(guest, 3);
++	regs->es = upt_x86_64_segment_selector(guest, 0);
++	regs->fs = upt_x86_64_segment_selector(guest, 4);
++	regs->gs = upt_x86_64_segment_selector(guest, 5);
++	regs->orig_eax = UPT_SYSCALL_NR(guest);
++	regs->eip = UPT_X86_64_RIP(guest);
++	regs->cs = upt_x86_64_segment_selector(guest, 1);
++	regs->eflags = UPT_X86_64_RFLAGS(guest);
++	regs->esp = UPT_X86_64(guest, UML_X86_64_RSP);
++	regs->ss = upt_x86_64_segment_selector(guest, 2);
++}
++
++static void set_user_regs32(struct uml_pt_regs *guest,
++			    const struct uml_x86_32_user_regs *regs)
++{
++	UPT_X86_64(guest, UML_X86_64_RBX) = regs->ebx;
++	UPT_X86_64(guest, UML_X86_64_RCX) = regs->ecx;
++	UPT_X86_64(guest, UML_X86_64_RDX) = regs->edx;
++	UPT_X86_64(guest, UML_X86_64_RSI) = regs->esi;
++	UPT_X86_64(guest, UML_X86_64_RDI) = regs->edi;
++	UPT_X86_64(guest, UML_X86_64_RBP) = regs->ebp;
++	UPT_X86_64(guest, UML_X86_64_RAX) = regs->eax;
++	upt_x86_64_set_segment_selector(guest, 3, regs->ds);
++	upt_x86_64_set_segment_selector(guest, 0, regs->es);
++	upt_x86_64_set_segment_selector(guest, 4, regs->fs);
++	upt_x86_64_set_segment_selector(guest, 5, regs->gs);
++	/* Sign-extended, so a 32-bit tracer's -1 skips the call, as on x86. */
++	UPT_SYSCALL_NR(guest) = (s32)regs->orig_eax;
++	guest->orig_x0 = regs->orig_eax;
++	UPT_X86_64_RIP(guest) = regs->eip;
++	upt_x86_64_set_segment_selector(guest, 1, regs->cs);
++	UPT_X86_64_RFLAGS(guest) =
++		(UPT_X86_64_RFLAGS(guest) & ~UML_X86_RFLAGS_TRACER_MASK) |
++		(regs->eflags & UML_X86_RFLAGS_TRACER_MASK) | 2;
++	UPT_X86_64(guest, UML_X86_64_RSP) = regs->esp;
++	upt_x86_64_set_segment_selector(guest, 2, regs->ss);
++}
++
+ unsigned long getreg(struct task_struct *child, int regno)
+ {
+ 	struct user_regs_struct regs;
+@@ -158,6 +207,32 @@ static int genregs_set(struct task_struct *target,
+ 	return error;
+ }
+ 
++static int genregs32_get(struct task_struct *target,
++			 const struct user_regset *regset, struct membuf to)
++{
++	struct uml_x86_32_user_regs regs;
++
++	get_user_regs32(&target->thread.regs.regs, &regs);
++	membuf_write(&to, &regs, sizeof(regs));
++	return 0;
++}
++
++static int genregs32_set(struct task_struct *target,
++			 const struct user_regset *regset,
++			 unsigned int pos, unsigned int count,
++			 const void *kbuf, const void __user *ubuf)
++{
++	struct uml_x86_32_user_regs regs;
++	int error;
++
++	get_user_regs32(&target->thread.regs.regs, &regs);
++	error = user_regset_copyin(&pos, &count, &kbuf, &ubuf,
++				   &regs, 0, sizeof(regs));
++	if (!error)
++		set_user_regs32(&target->thread.regs.regs, &regs);
++	return error;
++}
++
+ static int fpregs_get(struct task_struct *target,
+ 		      const struct user_regset *regset, struct membuf to)
+ {
+@@ -200,8 +275,29 @@ static const struct user_regset_view uml_x86_64_view = {
+ 	.n = ARRAY_SIZE(uml_x86_64_regsets),
+ };
+ 
++static const struct user_regset uml_x86_32_regsets[] = {
++	[REGSET_GENERAL] = {
++		USER_REGSET_NOTE_TYPE(PRSTATUS),
++		.n = sizeof(struct uml_x86_32_user_regs) / sizeof(u32),
++		.size = sizeof(u32),
++		.align = sizeof(u32),
++		.regset_get = genregs32_get,
++		.set = genregs32_set,
++	},
++};
++
++static const struct user_regset_view uml_x86_32_view = {
++	.name = "i386",
++	.e_machine = EM_386,
++	.regsets = uml_x86_32_regsets,
++	.n = ARRAY_SIZE(uml_x86_32_regsets),
++};
++
+ const struct user_regset_view *
+ task_user_regset_view(struct task_struct *task)
+ {
++	if (test_tsk_thread_flag(task, TIF_32BIT) ||
++	    upt_x86_32_task_mode(&task->thread.regs.regs))
++		return &uml_x86_32_view;
+ 	return &uml_x86_64_view;
+ }
+diff --git a/arch/arm64/um/shared/sysdep/ptrace.h b/arch/arm64/um/shared/sysdep/ptrace.h
+index d233d6e25a6672ef1f94c0df52d51b1be3d230de..1bf8f6133e9acb1fb5e3bb9577617bd06f9bde8e 100644
+--- a/arch/arm64/um/shared/sysdep/ptrace.h
++++ b/arch/arm64/um/shared/sysdep/ptrace.h
+@@ -88,6 +88,7 @@ struct uml_pt_regs {
+ #define UPT_X86_64_FS_BASE(regs) UPT_X((regs), 17)
+ #define UPT_X86_64_GS_BASE(regs) UPT_X((regs), 18)
+ #define UML_X86_64_COMPAT_SYSCALL (1UL << 32)
++#define UML_X86_32_TASK_MODE (1UL << 33)
+ /* PR_SET_TSC(PR_TSC_SIGSEGV): RDTSC and RDTSCP raise #GP. */
+ #define UML_X86_64_TSC_SIGSEGV (1UL << 34)
+ 
+@@ -99,6 +100,20 @@ static inline int upt_x86_64_compat_syscall(const struct uml_pt_regs *regs)
+ #define UPT_X86_64_COMPAT_SYSCALL(regs) \
+ 	upt_x86_64_compat_syscall(regs)
+ 
++static inline int upt_x86_32_task_mode(const struct uml_pt_regs *regs)
++{
++	return !!(regs->svcr & UML_X86_32_TASK_MODE);
++}
++
++static inline void upt_x86_32_set_task_mode(struct uml_pt_regs *regs,
++					     int enabled)
++{
++	if (enabled)
++		regs->svcr |= UML_X86_32_TASK_MODE;
++	else
++		regs->svcr &= ~UML_X86_32_TASK_MODE;
++}
++
+ static inline unsigned short
+ upt_x86_64_segment_selector(const struct uml_pt_regs *regs, unsigned int index)
+ {
+diff --git a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
+index 775f7b80119886229c864f2b7dd16f9b57b836ba..84b1210e87c4a7280016c2c16f6f2a6d3eb67c4a 100644
+--- a/arch/arm64/um/signal.c
++++ b/arch/arm64/um/signal.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0
+ 
++#include <linux/compat.h>
+ #include <linux/errno.h>
+ #include <linux/personality.h>
++#include <linux/restart_block.h>
+ #include <linux/sched.h>
+ #include <linux/signal.h>
+ #include <linux/string.h>
+@@ -9,6 +11,8 @@
+ #include <linux/uaccess.h>
+ #include <asm/elf.h>
+ #include <asm/ptrace.h>
++#include <frame_kern.h>
++#include "x86_syscall_abi.h"
+ 
+ /* Keep these layouts independent from the host architecture headers.  They
+  * are the Linux x86-64 userspace signal and XSAVE ABIs implemented by the
+@@ -96,6 +100,90 @@ struct uml_x86_64_xstate {
+ 	unsigned int ymmh_space[64];
+ };
+ 
++struct uml_x86_32_fpreg {
++	u16 significand[4];
++	u16 exponent;
++};
++
++struct uml_x86_32_fpstate_legacy {
++	u32 control;
++	u32 status;
++	u32 tag;
++	u32 instruction_pointer;
++	u32 code_selector;
++	u32 data_pointer;
++	u32 data_selector;
++	struct uml_x86_32_fpreg registers[8];
++	u16 saved_status;
++	u16 magic;
++};
++
++/* Linux places an i387 FSAVE header immediately before the ordinary
++ * FXSAVE/XSAVE image for an i386 signal frame.
++ */
++struct uml_x86_32_fpstate {
++	struct uml_x86_32_fpstate_legacy legacy;
++	struct uml_x86_64_fpstate fxsave;
++} __packed;
++
++struct uml_x86_32_xstate {
++	struct uml_x86_32_fpstate fpstate;
++	struct uml_x86_64_xstate_header header;
++	u32 ymmh_space[64];
++};
++
++struct uml_x86_32_sigcontext {
++	u16 gs, gs_high;
++	u16 fs, fs_high;
++	u16 es, es_high;
++	u16 ds, ds_high;
++	u32 di;
++	u32 si;
++	u32 bp;
++	u32 sp;
++	u32 bx;
++	u32 dx;
++	u32 cx;
++	u32 ax;
++	u32 trapno;
++	u32 error_code;
++	u32 ip;
++	u16 cs, cs_high;
++	u32 flags;
++	u32 sp_at_signal;
++	u16 ss, ss_high;
++	u32 fpstate;
++	u32 oldmask;
++	u32 cr2;
++};
++
++struct uml_x86_32_ucontext {
++	u32 flags;
++	u32 link;
++	compat_stack_t stack;
++	struct uml_x86_32_sigcontext mcontext;
++	compat_sigset_t sigmask;
++};
++
++struct uml_x86_32_rt_sigframe {
++	u32 pretcode;
++	s32 signal;
++	u32 siginfo_pointer;
++	u32 ucontext_pointer;
++	compat_siginfo_t info;
++	struct uml_x86_32_ucontext context;
++	u8 retcode[8];
++};
++
++struct uml_x86_32_sigframe {
++	u32 pretcode;
++	s32 signal;
++	struct uml_x86_32_sigcontext context;
++	struct uml_x86_32_fpstate fpstate_unused;
++	u32 extra_mask;
++	u8 retcode[8];
++};
++
+ /* The Darwin bridge stores sixteen 256-bit x86 vectors in the same 512-byte
+  * payload used by the arm64 FPSIMD register array.  The remaining words are
+  * x86 control state when the marker is present.
+@@ -124,6 +212,10 @@ struct uml_x86_64_task_fpstate {
+ #define UML_X86_64_XSTATE_SIZE sizeof(struct uml_x86_64_xstate)
+ #define UML_X86_64_XSTATE_FRAME_SIZE \
+ 	(UML_X86_64_XSTATE_SIZE + sizeof(unsigned int))
++#define UML_X86_32_FSAVE_HEADER_SIZE \
++	sizeof(struct uml_x86_32_fpstate_legacy)
++#define UML_X86_32_XSTATE_FRAME_SIZE \
++	(sizeof(struct uml_x86_32_xstate) + sizeof(u32))
+ #define UML_X86_64_X87_SIGNIFICAND_SLOT 19
+ #define UML_X86_64_X87_EXPONENT_SLOT 27
+ #define UML_X86_64_X87_TOP_MASK (7U << 11)
+@@ -131,10 +223,21 @@ struct uml_x86_64_task_fpstate {
+ #define UML_X86_64_RFLAGS_TF (1UL << 8)
+ #define UML_X86_64_RFLAGS_DF (1UL << 10)
+ #define UML_X86_64_RFLAGS_RF (1UL << 16)
++#define UML_X86_32_USER_CS 0x23
++#define UML_X86_32_USER_DS 0x2b
++#define UML_X86_32_NR_SIGRETURN 119
++#define UML_X86_32_NR_RT_SIGRETURN 173
+ 
+ static_assert(sizeof(struct uml_x86_64_fpstate) == 512);
+ static_assert(sizeof(struct uml_x86_64_xstate_header) == 64);
+ static_assert(sizeof(struct uml_x86_64_xstate) == 832);
++static_assert(sizeof(struct uml_x86_32_fpstate_legacy) == 112);
++static_assert(sizeof(struct uml_x86_32_fpstate) == 624);
++static_assert(sizeof(struct uml_x86_32_xstate) == 944);
++static_assert(sizeof(struct uml_x86_32_sigcontext) == 88);
++static_assert(sizeof(struct uml_x86_32_ucontext) == 116);
++static_assert(sizeof(struct uml_x86_32_rt_sigframe) == 268);
++static_assert(sizeof(struct uml_x86_32_sigframe) == 732);
+ static_assert(sizeof(struct uml_x86_64_task_fpstate) ==
+ 	      sizeof(elf_fpregset_t));
+ 
+@@ -202,7 +305,8 @@ static void clear_x86_64_fpstate(struct uml_pt_regs *guest)
+ }
+ 
+ static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
+-			       struct pt_regs *regs)
++			       struct pt_regs *regs,
++			       unsigned int extended_size)
+ {
+ 	struct uml_x86_64_xstate state = { };
+ 	struct uml_pt_regs *guest = &regs->regs;
+@@ -249,8 +353,7 @@ static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
+ 		}
+ 	}
+ 	state.fpstate.sw_reserved.magic1 = UML_X86_64_FP_XSTATE_MAGIC1;
+-	state.fpstate.sw_reserved.extended_size =
+-		UML_X86_64_XSTATE_FRAME_SIZE;
++	state.fpstate.sw_reserved.extended_size = extended_size;
+ 	state.fpstate.sw_reserved.xfeatures = UML_X86_64_XFEATURES;
+ 	state.fpstate.sw_reserved.xstate_size = UML_X86_64_XSTATE_SIZE;
+ 	state.header.xfeatures = UML_X86_64_XFEATURES;
+@@ -262,7 +365,8 @@ static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
+ }
+ 
+ static int restore_x86_64_fpstate(struct pt_regs *regs,
+-				  unsigned long user_address)
++				  unsigned long user_address,
++				  unsigned int extended_size)
+ {
+ 	struct uml_x86_64_xstate state = { };
+ 	struct uml_pt_regs *guest = &regs->regs;
+@@ -289,7 +393,7 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
+ 	if (state.fpstate.sw_reserved.magic1 ==
+ 		    UML_X86_64_FP_XSTATE_MAGIC1 &&
+ 	    state.fpstate.sw_reserved.extended_size ==
+-		    UML_X86_64_XSTATE_FRAME_SIZE &&
++		    extended_size &&
+ 	    state.fpstate.sw_reserved.xstate_size == UML_X86_64_XSTATE_SIZE) {
+ 		if (get_user(magic2, (unsigned int __user *)
+ 		    (user_address + UML_X86_64_XSTATE_SIZE)))
+@@ -364,6 +468,331 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
+ 	return 0;
+ }
+ 
++static int save_x86_32_fpstate(struct uml_x86_32_xstate __user *user_state,
++			       struct pt_regs *regs)
++{
++	struct uml_x86_32_fpstate_legacy legacy = { };
++	struct uml_pt_regs *guest = &regs->regs;
++	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
++	unsigned int top = 0;
++	unsigned int index;
++
++	legacy.control = 0x037f;
++	legacy.tag = 0xffff;
++	if (task->marker == UML_X86_64_FP_MARKER) {
++		top = (task->x87_tag_top >> 16) & 7;
++		legacy.control = (u16)task->x87_control_status;
++		/* The task keeps TOP apart from its status word; sigreturn
++		 * reads it back from the status word. */
++		legacy.status = ((task->x87_control_status >> 16) &
++				 ~UML_X86_64_X87_TOP_MASK) | (top << 11);
++		legacy.saved_status = legacy.status;
++		legacy.tag = (u16)task->x87_tag_top;
++	}
++	for (index = 0; index < 8; index++) {
++		unsigned int physical = (top + index) & 7;
++		u64 significand = UPT_X(guest,
++			UML_X86_64_X87_SIGNIFICAND_SLOT + physical);
++
++		memcpy(legacy.registers[index].significand, &significand,
++		       sizeof(significand));
++		legacy.registers[index].exponent =
++			x86_64_x87_exponent(guest, physical);
++	}
++	if (copy_to_user(&user_state->fpstate.legacy, &legacy,
++			 sizeof(legacy)))
++		return 1;
++	return save_x86_64_fpstate(
++		(struct uml_x86_64_xstate __user *)((unsigned long)user_state +
++			UML_X86_32_FSAVE_HEADER_SIZE),
++		regs, UML_X86_32_XSTATE_FRAME_SIZE);
++}
++
++static int restore_x86_32_fpstate(struct pt_regs *regs,
++				  unsigned long user_address)
++{
++	struct uml_x86_32_fpstate_legacy legacy;
++	struct uml_pt_regs *guest = &regs->regs;
++	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
++	unsigned int top;
++	unsigned int index;
++
++	if (!user_address) {
++		clear_x86_64_fpstate(guest);
++		return 0;
++	}
++	if (user_address > U32_MAX - UML_X86_32_XSTATE_FRAME_SIZE ||
++	    copy_from_user(&legacy, (void __user *)user_address,
++			   sizeof(legacy)))
++		return 1;
++	if (restore_x86_64_fpstate(regs,
++		user_address + UML_X86_32_FSAVE_HEADER_SIZE,
++		UML_X86_32_XSTATE_FRAME_SIZE))
++		return 1;
++
++	top = ((u16)legacy.status >> 11) & 7;
++	for (index = 0; index < 8; index++) {
++		unsigned int physical = (top + index) & 7;
++		u64 significand;
++
++		memcpy(&significand, legacy.registers[index].significand,
++		       sizeof(significand));
++		UPT_X(guest, UML_X86_64_X87_SIGNIFICAND_SLOT + physical) =
++			significand;
++		x86_64_set_x87_exponent(guest, physical,
++			legacy.registers[index].exponent);
++	}
++	task->x87_control_status = (u16)legacy.control |
++		((unsigned int)((u16)legacy.status &
++		  ~UML_X86_64_X87_TOP_MASK) << 16);
++	task->x87_tag_top = (u16)legacy.tag | (top << 16);
++	return 0;
++}
++
++static int save_x86_32_mcontext(struct uml_x86_32_sigcontext __user *context,
++				struct pt_regs *regs, u32 oldmask,
++				unsigned long fpstate)
++{
++	struct uml_pt_regs *guest = &regs->regs;
++	struct uml_x86_32_sigcontext state;
++
++	if (fpstate > U32_MAX)
++		return 1;
++	state = (struct uml_x86_32_sigcontext) {
++		.gs = upt_x86_64_segment_selector(guest, 5),
++		.fs = upt_x86_64_segment_selector(guest, 4),
++		.es = upt_x86_64_segment_selector(guest, 0),
++		.ds = upt_x86_64_segment_selector(guest, 3),
++		.di = UPT_X86_64(guest, UML_X86_64_RDI),
++		.si = UPT_X86_64(guest, UML_X86_64_RSI),
++		.bp = UPT_X86_64(guest, UML_X86_64_RBP),
++		.sp = UPT_X86_64(guest, UML_X86_64_RSP),
++		.bx = UPT_X86_64(guest, UML_X86_64_RBX),
++		.dx = UPT_X86_64(guest, UML_X86_64_RDX),
++		.cx = UPT_X86_64(guest, UML_X86_64_RCX),
++		.ax = UPT_X86_64(guest, UML_X86_64_RAX),
++		.trapno = guest->faultinfo.trap_no,
++		.error_code = guest->faultinfo.error_code,
++		.ip = UPT_X86_64_RIP(guest),
++		.cs = upt_x86_64_segment_selector(guest, 1),
++		.flags = UPT_X86_64_RFLAGS(guest),
++		.sp_at_signal = UPT_X86_64(guest, UML_X86_64_RSP),
++		.ss = upt_x86_64_segment_selector(guest, 2),
++		.fpstate = fpstate,
++		.oldmask = oldmask,
++		.cr2 = guest->faultinfo.cr2,
++	};
++	return copy_to_user(context, &state, sizeof(state));
++}
++
++static unsigned short x86_32_fixup_rpl(unsigned short selector)
++{
++	return selector <= 3 ? selector : selector | 3;
++}
++
++static int restore_x86_32_mcontext(struct pt_regs *regs,
++				   struct uml_x86_32_sigcontext __user *context)
++{
++	struct uml_x86_32_sigcontext state;
++	struct uml_pt_regs *guest = &regs->regs;
++	unsigned long flags = UPT_X86_64_RFLAGS(guest);
++
++	current->restart_block.fn = do_no_restart_syscall;
++	if (copy_from_user(&state, context, sizeof(state)))
++		return 1;
++	if (!(state.cs & ~3U) || !(state.ss & ~3U))
++		return 1;
++	UPT_X86_64(guest, UML_X86_64_RDI) = state.di;
++	UPT_X86_64(guest, UML_X86_64_RSI) = state.si;
++	UPT_X86_64(guest, UML_X86_64_RBP) = state.bp;
++	UPT_X86_64(guest, UML_X86_64_RSP) = state.sp;
++	UPT_X86_64(guest, UML_X86_64_RBX) = state.bx;
++	UPT_X86_64(guest, UML_X86_64_RDX) = state.dx;
++	UPT_X86_64(guest, UML_X86_64_RCX) = state.cx;
++	UPT_X86_64(guest, UML_X86_64_RAX) = state.ax;
++	UPT_X86_64_RIP(guest) = state.ip;
++	UPT_X86_64_RFLAGS(guest) =
++		(flags & ~UML_X86_RFLAGS_RESTORE_MASK) |
++		(state.flags & UML_X86_RFLAGS_RESTORE_MASK) | 2;
++	upt_x86_64_set_segment_selector(guest, 5, x86_32_fixup_rpl(state.gs));
++	upt_x86_64_set_segment_selector(guest, 4, x86_32_fixup_rpl(state.fs));
++	upt_x86_64_set_segment_selector(guest, 0, x86_32_fixup_rpl(state.es));
++	upt_x86_64_set_segment_selector(guest, 3, x86_32_fixup_rpl(state.ds));
++	upt_x86_64_set_segment_selector(guest, 1, state.cs | 3);
++	upt_x86_64_set_segment_selector(guest, 2, state.ss | 3);
++	if (restore_x86_32_fpstate(regs, state.fpstate))
++		return 1;
++	guest->svcr &= ~UML_X86_64_COMPAT_SYSCALL;
++	PT_REGS_SYSCALL_NR(regs) = -1;
++	return 0;
++}
++
++static int allocate_x86_32_signal_frame(unsigned long stack_top,
++					 size_t frame_size,
++					 void __user **frame_out,
++					 struct uml_x86_32_xstate __user **fpstate_out)
++{
++	unsigned long frame_address;
++	unsigned long frame_end;
++	unsigned long fpstate_address;
++	unsigned long fxsave_address;
++
++	if (stack_top < frame_size + UML_X86_32_XSTATE_FRAME_SIZE + 64)
++		return 1;
++	fxsave_address = round_down(stack_top -
++		UML_X86_64_XSTATE_FRAME_SIZE, 64);
++	if (fxsave_address < UML_X86_32_FSAVE_HEADER_SIZE)
++		return 1;
++	fpstate_address = fxsave_address - UML_X86_32_FSAVE_HEADER_SIZE;
++	if (fpstate_address < frame_size + 16)
++		return 1;
++	frame_address = fpstate_address - frame_size;
++	frame_address = ((frame_address + 4) & ~15UL) - 4;
++	frame_end = fxsave_address + UML_X86_64_XSTATE_FRAME_SIZE;
++	if (frame_end < frame_address ||
++	    !access_ok((void __user *)frame_address,
++		       frame_end - frame_address))
++		return 1;
++	*frame_out = (void __user *)frame_address;
++	*fpstate_out = (void __user *)fpstate_address;
++	return 0;
++}
++
++static int x86_32_signal_restorer(struct ksignal *ksig,
++				  unsigned long fallback,
++				  u32 *restorer_out)
++{
++	unsigned long restorer = fallback;
++
++	if (ksig->ka.sa.sa_flags & SA_RESTORER)
++		restorer = (unsigned long)ksig->ka.sa.sa_restorer;
++	if (restorer > U32_MAX)
++		return 1;
++	*restorer_out = restorer;
++	return 0;
++}
++
++static void enter_x86_32_signal_handler(struct ksignal *ksig,
++					struct pt_regs *regs,
++					unsigned long frame,
++					unsigned long info,
++					unsigned long context)
++{
++	struct uml_pt_regs *guest = &regs->regs;
++
++	clear_x86_64_fpstate(guest);
++	upt_x86_32_set_task_mode(guest, 1);
++	upt_x86_64_set_segment_selector(guest, 0, UML_X86_32_USER_DS);
++	upt_x86_64_set_segment_selector(guest, 1, UML_X86_32_USER_CS);
++	upt_x86_64_set_segment_selector(guest, 2, UML_X86_32_USER_DS);
++	upt_x86_64_set_segment_selector(guest, 3, UML_X86_32_USER_DS);
++	guest->svcr &= ~UML_X86_64_COMPAT_SYSCALL;
++	UPT_X86_64(guest, UML_X86_64_RSP) = frame;
++	UPT_X86_64_RIP(guest) = (unsigned long)ksig->ka.sa.sa_handler;
++	UPT_X86_64(guest, UML_X86_64_RAX) = ksig->sig;
++	UPT_X86_64(guest, UML_X86_64_RDX) = info;
++	UPT_X86_64(guest, UML_X86_64_RCX) = context;
++	UPT_X86_64_RFLAGS(guest) &=
++		~(UML_X86_64_RFLAGS_TF | UML_X86_64_RFLAGS_DF |
++		  UML_X86_64_RFLAGS_RF);
++}
++
++static int setup_x86_32_legacy_signal_stack(unsigned long stack_top,
++					    struct ksignal *ksig,
++					    struct pt_regs *regs,
++					    sigset_t *mask)
++{
++	static const u8 retcode[8] = {
++		0x58, 0xb8, UML_X86_32_NR_SIGRETURN, 0, 0, 0, 0xcd, 0x80,
++	};
++	struct uml_x86_32_sigframe __user *frame;
++	struct uml_x86_32_xstate __user *fpstate;
++	void __user *frame_pointer;
++	u32 restorer;
++	int error = 0;
++
++	if (allocate_x86_32_signal_frame(stack_top, sizeof(*frame),
++					 &frame_pointer, &fpstate))
++		return 1;
++	frame = frame_pointer;
++	if ((unsigned long)frame > U32_MAX ||
++	    (unsigned long)ksig->ka.sa.sa_handler > U32_MAX ||
++	    x86_32_signal_restorer(ksig,
++		(unsigned long)&frame->retcode, &restorer))
++		return 1;
++
++	error |= put_user(restorer, &frame->pretcode);
++	error |= put_user(ksig->sig, &frame->signal);
++	error |= save_x86_32_fpstate(fpstate, regs);
++	error |= save_x86_32_mcontext(&frame->context, regs,
++		mask->sig[0], (unsigned long)fpstate);
++	error |= put_user((u32)(mask->sig[0] >> 32), &frame->extra_mask);
++	error |= copy_to_user(frame->retcode, retcode, sizeof(retcode));
++	if (error)
++		return error;
++
++	enter_x86_32_signal_handler(ksig, regs, (unsigned long)frame, 0, 0);
++	return 0;
++}
++
++static int setup_x86_32_rt_signal_stack(unsigned long stack_top,
++					struct ksignal *ksig,
++					struct pt_regs *regs,
++					sigset_t *mask)
++{
++	static const u8 retcode[8] = {
++		0xb8, UML_X86_32_NR_RT_SIGRETURN, 0, 0, 0, 0xcd, 0x80, 0,
++	};
++	struct uml_x86_32_rt_sigframe __user *frame;
++	struct uml_x86_32_xstate __user *fpstate;
++	void __user *frame_pointer;
++	u32 restorer;
++	int error = 0;
++
++	if (allocate_x86_32_signal_frame(stack_top, sizeof(*frame),
++					 &frame_pointer, &fpstate))
++		return 1;
++	frame = frame_pointer;
++	if ((unsigned long)frame > U32_MAX ||
++	    (unsigned long)ksig->ka.sa.sa_handler > U32_MAX ||
++	    x86_32_signal_restorer(ksig,
++		(unsigned long)&frame->retcode, &restorer))
++		return 1;
++
++	error |= put_user(restorer, &frame->pretcode);
++	error |= put_user(ksig->sig, &frame->signal);
++	error |= put_user((u32)(unsigned long)&frame->info,
++			  &frame->siginfo_pointer);
++	error |= put_user((u32)(unsigned long)&frame->context,
++			  &frame->ucontext_pointer);
++	error |= copy_siginfo_to_user32(&frame->info, &ksig->info);
++	error |= put_user(UML_X86_64_UC_FP_XSTATE, &frame->context.flags);
++	error |= put_user(0, &frame->context.link);
++	error |= __compat_save_altstack(&frame->context.stack,
++		UPT_X86_64(&regs->regs, UML_X86_64_RSP));
++	error |= put_compat_sigset(&frame->context.sigmask, mask,
++				   sizeof(frame->context.sigmask));
++	error |= save_x86_32_fpstate(fpstate, regs);
++	error |= save_x86_32_mcontext(&frame->context.mcontext, regs,
++		mask->sig[0], (unsigned long)fpstate);
++	error |= copy_to_user(frame->retcode, retcode, sizeof(retcode));
++	if (error)
++		return error;
++
++	enter_x86_32_signal_handler(ksig, regs, (unsigned long)frame,
++		(unsigned long)&frame->info, (unsigned long)&frame->context);
++	return 0;
++}
++
++static int setup_x86_32_signal_stack(unsigned long stack_top,
++				     struct ksignal *ksig,
++				     struct pt_regs *regs, sigset_t *mask)
++{
++	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
++		return setup_x86_32_rt_signal_stack(stack_top, ksig, regs, mask);
++	return setup_x86_32_legacy_signal_stack(stack_top, ksig, regs, mask);
++}
++
+ static int
+ save_x86_64_mcontext(struct uml_x86_64_sigcontext __user *context,
+ 		     struct pt_regs *regs, unsigned long oldmask,
+@@ -435,7 +864,8 @@ restore_x86_64_mcontext(struct pt_regs *regs,
+ 		return 1;
+ 	upt_x86_64_set_segment_selector(guest, 1, state.cs | 3);
+ 	upt_x86_64_set_segment_selector(guest, 2, state.ss | 3);
+-	if (restore_x86_64_fpstate(regs, state.fpstate))
++	if (restore_x86_64_fpstate(regs, state.fpstate,
++				    UML_X86_64_XSTATE_FRAME_SIZE))
+ 		return 1;
+ 	guest->svcr &= ~UML_X86_64_COMPAT_SYSCALL;
+ 	PT_REGS_SYSCALL_NR(regs) = -1;
+@@ -483,7 +913,8 @@ static int setup_x86_64_signal_stack(unsigned long stack_top,
+ 	error |= __save_altstack(&frame->uc.uc_stack,
+ 		UPT_X86_64(&regs->regs, UML_X86_64_RSP));
+ 	error |= __copy_to_user(&frame->uc.uc_sigmask, mask, sizeof(*mask));
+-	error |= save_x86_64_fpstate(fpstate, regs);
++	error |= save_x86_64_fpstate(fpstate, regs,
++				  UML_X86_64_XSTATE_FRAME_SIZE);
+ 	error |= save_x86_64_mcontext(&frame->uc.uc_mcontext, regs,
+ 		mask->sig[0], (unsigned long)fpstate);
+ 	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
+@@ -513,6 +944,8 @@ static int setup_x86_64_signal_stack(unsigned long stack_top,
+ int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
+ 			  struct pt_regs *regs, sigset_t *mask)
+ {
++	if (test_thread_flag(TIF_32BIT))
++		return setup_x86_32_signal_stack(stack_top, ksig, regs, mask);
+ 	return setup_x86_64_signal_stack(stack_top, ksig, regs, mask);
+ }
+ 
+@@ -540,3 +973,72 @@ SYSCALL_DEFINE0(rt_sigreturn)
+ 	force_sig(SIGSEGV);
+ 	return 0;
+ }
++
++asmlinkage long
++uml_x86_32_rt_sigreturn(unsigned long unused0, unsigned long unused1,
++			unsigned long unused2, unsigned long unused3,
++			unsigned long unused4, unsigned long unused5)
++{
++	struct pt_regs *regs = current_pt_regs();
++	unsigned long sp = UPT_X86_64(&regs->regs, UML_X86_64_RSP);
++	struct uml_x86_32_rt_sigframe __user *frame;
++	sigset_t set;
++
++	(void)unused0;
++	(void)unused1;
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	if (sp < sizeof(u32))
++		goto bad_frame;
++	frame = (void __user *)(sp - sizeof(u32));
++	if (!access_ok(frame, sizeof(*frame)) ||
++	    get_compat_sigset(&set, &frame->context.sigmask))
++		goto bad_frame;
++	set_current_blocked(&set);
++	if (restore_x86_32_mcontext(regs, &frame->context.mcontext) ||
++	    compat_restore_altstack(&frame->context.stack))
++		goto bad_frame;
++	return PT_REGS_SYSCALL_RET(regs);
++
++bad_frame:
++	force_sig(SIGSEGV);
++	return 0;
++}
++
++asmlinkage long
++uml_x86_32_sigreturn(unsigned long unused0, unsigned long unused1,
++		     unsigned long unused2, unsigned long unused3,
++		     unsigned long unused4, unsigned long unused5)
++{
++	struct pt_regs *regs = current_pt_regs();
++	unsigned long sp = UPT_X86_64(&regs->regs, UML_X86_64_RSP);
++	struct uml_x86_32_sigframe __user *frame;
++	sigset_t set;
++	u32 low, high;
++
++	(void)unused0;
++	(void)unused1;
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	if (sp < 2 * sizeof(u32))
++		goto bad_frame;
++	frame = (void __user *)(sp - 2 * sizeof(u32));
++	if (!access_ok(frame, sizeof(*frame)) ||
++	    get_user(low, &frame->context.oldmask) ||
++	    get_user(high, &frame->extra_mask))
++		goto bad_frame;
++	sigemptyset(&set);
++	set.sig[0] = ((u64)high << 32) | low;
++	set_current_blocked(&set);
++	if (restore_x86_32_mcontext(regs, &frame->context))
++		goto bad_frame;
++	return PT_REGS_SYSCALL_RET(regs);
++
++bad_frame:
++	force_sig(SIGSEGV);
++	return 0;
++}
+diff --git a/arch/arm64/um/tls.c b/arch/arm64/um/tls.c
+index cfbf7f47ac4cd06b5ec5c20b664c59ff9c60aa27..b18a097e862abd9fb5893f912a0d490d281c8cb5 100644
+--- a/arch/arm64/um/tls.c
++++ b/arch/arm64/um/tls.c
+@@ -2,6 +2,7 @@
+ 
+ #include <linux/sched.h>
+ #include <asm/ptrace.h>
++#include "x86_32.h"
+ 
+ void clear_flushed_tls(struct task_struct *task)
+ {
+@@ -14,6 +15,8 @@ void clear_flushed_tls(struct task_struct *task)
+ 
+ int arch_set_tls(struct task_struct *task, unsigned long tls)
+ {
++	if (upt_x86_32_task_mode(&task->thread.regs.regs))
++		return uml_x86_32_set_task_tls(task, tls);
+ 	UPT_X86_64_FS_BASE(&task->thread.regs.regs) = tls;
+ 	return 0;
+ }
+diff --git a/arch/arm64/um/x86_32.h b/arch/arm64/um/x86_32.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..76a56e3ed77af00063dc201bd461565318be63b8
+--- /dev/null
++++ b/arch/arm64/um/x86_32.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_X86_32_H
++#define __UM_ARM64_X86_32_H
++
++struct task_struct;
++
++int uml_x86_32_set_task_tls(struct task_struct *task, unsigned long descriptor);
++
++#endif
+diff --git a/arch/arm64/um/x86_32_syscalls.c b/arch/arm64/um/x86_32_syscalls.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..05a36dea0110573f859fc4487e04f89eb3580ab6
+--- /dev/null
++++ b/arch/arm64/um/x86_32_syscalls.c
+@@ -0,0 +1,580 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/cache.h>
++#include <linux/compat.h>
++#include <linux/cred.h>
++#include <linux/linkage.h>
++#include <linux/fs.h>
++#include <linux/highuid.h>
++#include <linux/kdev_t.h>
++#include <linux/mm.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/stat.h>
++#include <linux/string.h>
++#include <linux/sys.h>
++#include <linux/syscalls.h>
++#include <linux/uaccess.h>
++#include <asm/syscall.h>
++#include <asm/unistd.h>
++#include "x86_32.h"
++#include "x86_syscall_abi.h"
++
++/*
++ * The i386 TLS entries of an x86-64 kernel's GDT: entries 12 to 14,
++ * selectors 0x63, 0x6b and 0x73, as GDT_ENTRY_TLS_MIN places them.  Each
++ * installed descriptor keeps its entry number, which is how the host finds
++ * the entry a selector names.
++ */
++enum {
++	UML_X86_32_TLS_MIN = 12,
++	UML_X86_32_TLS_ENTRIES = 3,
++};
++
++struct uml_x86_32_user_desc {
++	u32 entry_number;
++	u32 base_addr;
++	u32 limit;
++	u32 seg_32bit : 1;
++	u32 contents : 2;
++	u32 read_exec_only : 1;
++	u32 limit_in_pages : 1;
++	u32 seg_not_present : 1;
++	u32 useable : 1;
++	u32 reserved : 25;
++};
++
++/* The guest registers carry one descriptor per compat_tls pair. */
++static_assert(sizeof(struct uml_x86_32_user_desc) ==
++	sizeof(((struct uml_pt_regs *)0)->compat_tls[0]));
++static_assert(ARRAY_SIZE(((struct uml_pt_regs *)0)->compat_tls) ==
++	UML_X86_32_TLS_ENTRIES);
++
++static struct uml_x86_32_user_desc *
++uml_x86_32_tls_slot(struct uml_pt_regs *guest, unsigned int index)
++{
++	return (void *)&guest->compat_tls[index][0];
++}
++
++static bool uml_x86_32_tls_zero(const struct uml_x86_32_user_desc *info)
++{
++	return info->base_addr == 0 && info->limit == 0 &&
++		info->contents == 0 && info->read_exec_only == 0 &&
++		info->seg_32bit == 0 && info->limit_in_pages == 0 &&
++		info->seg_not_present == 0 && info->useable == 0;
++}
++
++static bool uml_x86_32_tls_empty(const struct uml_x86_32_user_desc *info)
++{
++	return info->base_addr == 0 && info->limit == 0 &&
++		info->contents == 0 && info->read_exec_only == 1 &&
++		info->seg_32bit == 0 && info->limit_in_pages == 0 &&
++		info->seg_not_present == 1 && info->useable == 0;
++}
++
++static bool uml_x86_32_tls_valid(const struct uml_x86_32_user_desc *info)
++{
++	if (uml_x86_32_tls_zero(info) || uml_x86_32_tls_empty(info))
++		return true;
++	return info->seg_32bit && info->contents <= 1 &&
++		!info->seg_not_present;
++}
++
++static int
++uml_x86_32_install_tls(struct task_struct *task,
++		       struct uml_x86_32_user_desc *info)
++{
++	struct uml_pt_regs *guest = &task->thread.regs.regs;
++	unsigned int index = info->entry_number;
++	unsigned int selector;
++	unsigned long base;
++	bool empty;
++
++	if (index < UML_X86_32_TLS_MIN ||
++	    index >= UML_X86_32_TLS_MIN + UML_X86_32_TLS_ENTRIES)
++		return -EINVAL;
++
++	info->reserved = 0;
++	empty = uml_x86_32_tls_zero(info) || uml_x86_32_tls_empty(info);
++	if (empty)
++		memset(uml_x86_32_tls_slot(guest, index - UML_X86_32_TLS_MIN),
++		       0, sizeof(*info));
++	else
++		*uml_x86_32_tls_slot(guest, index - UML_X86_32_TLS_MIN) = *info;
++
++	selector = (index << 3) | 3;
++	base = empty ? 0 : info->base_addr;
++	if (upt_x86_64_segment_selector(guest, 4) == selector)
++		UPT_X86_64_FS_BASE(guest) = base;
++	if (upt_x86_64_segment_selector(guest, 5) == selector)
++		UPT_X86_64_GS_BASE(guest) = base;
++	return 0;
++}
++
++int uml_x86_32_set_task_tls(struct task_struct *task,
++			    unsigned long descriptor_address)
++{
++	struct uml_x86_32_user_desc __user *user_desc =
++		(void __user *)descriptor_address;
++	struct uml_x86_32_user_desc info;
++
++	if (copy_from_user(&info, user_desc, sizeof(info)))
++		return -EFAULT;
++	if (!uml_x86_32_tls_valid(&info))
++		return -EINVAL;
++
++	/* clone(2) must name an existing TLS slot; it never allocates one. */
++	if (info.entry_number == (u32)-1)
++		return -EINVAL;
++	return uml_x86_32_install_tls(task, &info);
++}
++
++asmlinkage long
++uml_x86_32_set_thread_area(unsigned long descriptor_address,
++			   unsigned long unused1, unsigned long unused2,
++			   unsigned long unused3, unsigned long unused4,
++			   unsigned long unused5)
++{
++	struct uml_x86_32_user_desc __user *user_desc =
++		(void __user *)descriptor_address;
++	struct uml_x86_32_user_desc info;
++	struct uml_pt_regs *guest = &current->thread.regs.regs;
++	unsigned int index;
++
++	(void)unused1;
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	if (copy_from_user(&info, user_desc, sizeof(info)))
++		return -EFAULT;
++	if (!uml_x86_32_tls_valid(&info))
++		return -EINVAL;
++
++	index = info.entry_number;
++	if (index == (u32)-1) {
++		for (index = 0; index < UML_X86_32_TLS_ENTRIES; ++index) {
++			if (guest->compat_tls[index][0] == 0 &&
++			    guest->compat_tls[index][1] == 0)
++				break;
++		}
++		if (index == UML_X86_32_TLS_ENTRIES)
++			return -ESRCH;
++		index += UML_X86_32_TLS_MIN;
++		if (put_user(index, &user_desc->entry_number))
++			return -EFAULT;
++	}
++	info.entry_number = index;
++	return uml_x86_32_install_tls(current, &info);
++}
++
++asmlinkage long
++uml_x86_32_openat(unsigned long dfd, unsigned long filename,
++		  unsigned long x86_flags, unsigned long mode,
++		  unsigned long unused4, unsigned long unused5)
++{
++	int flags = uml_x86_to_native_open_flags((u32)x86_flags);
++
++	(void)unused4;
++	(void)unused5;
++	return do_sys_open((int)dfd, (const char __user *)filename, flags,
++			   (umode_t)mode);
++}
++
++asmlinkage long
++uml_x86_32_open(unsigned long filename, unsigned long x86_flags,
++		unsigned long mode, unsigned long unused3,
++		unsigned long unused4, unsigned long unused5)
++{
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	return uml_x86_32_openat(AT_FDCWD, filename, x86_flags, mode, 0, 0);
++}
++
++struct uml_x86_32_mmap_args {
++	u32 address;
++	u32 length;
++	u32 protection;
++	u32 flags;
++	u32 fd;
++	u32 offset;
++};
++
++asmlinkage long
++uml_x86_32_mmap(unsigned long args_address, unsigned long unused1,
++		unsigned long unused2, unsigned long unused3,
++		unsigned long unused4, unsigned long unused5)
++{
++	struct uml_x86_32_mmap_args args;
++
++	(void)unused1;
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	if (copy_from_user(&args, (const void __user *)args_address,
++			   sizeof(args)))
++		return -EFAULT;
++	if (args.offset & ~PAGE_MASK)
++		return -EINVAL;
++	return ksys_mmap_pgoff(args.address, args.length, args.protection,
++		args.flags, args.fd, args.offset >> PAGE_SHIFT);
++}
++
++asmlinkage long
++uml_x86_32_clone(unsigned long clone_flags, unsigned long stack,
++		 unsigned long parent_tid, unsigned long tls,
++		 unsigned long child_tid, unsigned long unused5)
++{
++	struct kernel_clone_args args = {
++		.flags = clone_flags & ~CSIGNAL,
++		.pidfd = (int __user *)parent_tid,
++		.child_tid = (int __user *)child_tid,
++		.parent_tid = (int __user *)parent_tid,
++		.exit_signal = clone_flags & CSIGNAL,
++		.stack = stack,
++		.tls = tls,
++	};
++
++	(void)unused5;
++	return kernel_clone(&args);
++}
++
++static u64 uml_x86_32_join_u64(unsigned long low, unsigned long high)
++{
++	return ((u64)(u32)high << 32) | (u32)low;
++}
++
++asmlinkage long
++uml_x86_32_truncate64(unsigned long filename, unsigned long offset_low,
++		     unsigned long offset_high, unsigned long unused3,
++		     unsigned long unused4, unsigned long unused5)
++{
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	return ksys_truncate((const char __user *)filename,
++		uml_x86_32_join_u64(offset_low, offset_high));
++}
++
++asmlinkage long
++uml_x86_32_ftruncate64(unsigned long fd, unsigned long offset_low,
++		      unsigned long offset_high, unsigned long unused3,
++		      unsigned long unused4, unsigned long unused5)
++{
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	return ksys_ftruncate(fd,
++		uml_x86_32_join_u64(offset_low, offset_high));
++}
++
++asmlinkage long
++uml_x86_32_pread64(unsigned long fd, unsigned long buffer,
++		   unsigned long count, unsigned long offset_low,
++		   unsigned long offset_high, unsigned long unused5)
++{
++	(void)unused5;
++	return ksys_pread64(fd, (char __user *)buffer, (u32)count,
++		uml_x86_32_join_u64(offset_low, offset_high));
++}
++
++asmlinkage long
++uml_x86_32_pwrite64(unsigned long fd, unsigned long buffer,
++		    unsigned long count, unsigned long offset_low,
++		    unsigned long offset_high, unsigned long unused5)
++{
++	(void)unused5;
++	return ksys_pwrite64(fd, (const char __user *)buffer, (u32)count,
++		uml_x86_32_join_u64(offset_low, offset_high));
++}
++
++asmlinkage long
++uml_x86_32_readahead(unsigned long fd, unsigned long offset_low,
++		     unsigned long offset_high, unsigned long count,
++		     unsigned long unused4, unsigned long unused5)
++{
++	(void)unused4;
++	(void)unused5;
++	return ksys_readahead(fd,
++		uml_x86_32_join_u64(offset_low, offset_high), (u32)count);
++}
++
++asmlinkage long
++uml_x86_32_fadvise64(unsigned long fd, unsigned long offset_low,
++		    unsigned long offset_high, unsigned long length,
++		    unsigned long advice, unsigned long unused5)
++{
++	(void)unused5;
++	return ksys_fadvise64_64(fd,
++		uml_x86_32_join_u64(offset_low, offset_high), (u32)length,
++		(int)advice);
++}
++
++asmlinkage long
++uml_x86_32_fadvise64_64(unsigned long fd, unsigned long offset_low,
++		       unsigned long offset_high, unsigned long length_low,
++		       unsigned long length_high, unsigned long advice)
++{
++	return ksys_fadvise64_64(fd,
++		uml_x86_32_join_u64(offset_low, offset_high),
++		uml_x86_32_join_u64(length_low, length_high), (int)advice);
++}
++
++asmlinkage long
++uml_x86_32_sync_file_range(unsigned long fd, unsigned long offset_low,
++			   unsigned long offset_high, unsigned long length_low,
++			   unsigned long length_high, unsigned long flags)
++{
++	return ksys_sync_file_range(fd,
++		uml_x86_32_join_u64(offset_low, offset_high),
++		uml_x86_32_join_u64(length_low, length_high), flags);
++}
++
++asmlinkage long
++uml_x86_32_fallocate(unsigned long fd, unsigned long mode,
++		     unsigned long offset_low, unsigned long offset_high,
++		     unsigned long length_low, unsigned long length_high)
++{
++	return ksys_fallocate(fd, mode,
++		uml_x86_32_join_u64(offset_low, offset_high),
++		uml_x86_32_join_u64(length_low, length_high));
++}
++
++struct uml_x86_32_old_stat {
++	u16 dev;
++	u16 ino;
++	u16 mode;
++	u16 nlink;
++	u16 uid;
++	u16 gid;
++	u16 rdev;
++	u32 size;
++	u32 atime;
++	u32 mtime;
++	u32 ctime;
++};
++
++static_assert(sizeof(struct uml_x86_32_old_stat) == 32);
++
++static long uml_x86_32_copy_old_stat(const struct kstat *stat,
++				     unsigned long destination)
++{
++	struct uml_x86_32_old_stat result = {
++		.dev = old_encode_dev(stat->dev),
++		.ino = stat->ino,
++		.mode = stat->mode,
++		.nlink = stat->nlink,
++		.rdev = old_encode_dev(stat->rdev),
++		.size = stat->size,
++		.atime = stat->atime.tv_sec,
++		.mtime = stat->mtime.tv_sec,
++		.ctime = stat->ctime.tv_sec,
++	};
++
++	if (result.ino != stat->ino || result.nlink != stat->nlink ||
++	    (u64)stat->size > U32_MAX)
++		return -EOVERFLOW;
++	SET_UID(result.uid, from_kuid_munged(current_user_ns(), stat->uid));
++	SET_GID(result.gid, from_kgid_munged(current_user_ns(), stat->gid));
++	return copy_to_user((void __user *)destination, &result,
++			    sizeof(result)) ? -EFAULT : 0;
++}
++
++static long uml_x86_32_old_stat_call(unsigned long arg1,
++				     unsigned long destination, bool follow)
++{
++	struct kstat stat;
++	long error;
++
++	if (follow)
++		error = vfs_stat((const char __user *)arg1, &stat);
++	else
++		error = vfs_lstat((const char __user *)arg1, &stat);
++	if (error)
++		return error;
++	return uml_x86_32_copy_old_stat(&stat, destination);
++}
++
++asmlinkage long
++uml_x86_32_old_stat(unsigned long filename, unsigned long destination,
++		    unsigned long unused2, unsigned long unused3,
++		    unsigned long unused4, unsigned long unused5)
++{
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	return uml_x86_32_old_stat_call(filename, destination, true);
++}
++
++asmlinkage long
++uml_x86_32_old_lstat(unsigned long filename, unsigned long destination,
++		     unsigned long unused2, unsigned long unused3,
++		     unsigned long unused4, unsigned long unused5)
++{
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	return uml_x86_32_old_stat_call(filename, destination, false);
++}
++
++asmlinkage long
++uml_x86_32_old_fstat(unsigned long fd, unsigned long destination,
++		     unsigned long unused2, unsigned long unused3,
++		     unsigned long unused4, unsigned long unused5)
++{
++	struct kstat stat;
++	long error;
++
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	error = vfs_fstat(fd, &stat);
++	if (error)
++		return error;
++	return uml_x86_32_copy_old_stat(&stat, destination);
++}
++
++struct uml_x86_32_stat64 {
++	u64 dev;
++	u8 pad0[4];
++	u32 broken_ino;
++	u32 mode;
++	u32 nlink;
++	u32 uid;
++	u32 gid;
++	u64 rdev;
++	u8 pad3[4];
++	s64 size;
++	u32 blksize;
++	s64 blocks;
++	u32 atime;
++	u32 atime_nsec;
++	u32 mtime;
++	u32 mtime_nsec;
++	u32 ctime;
++	u32 ctime_nsec;
++	u64 ino;
++} __packed;
++
++static_assert(sizeof(struct uml_x86_32_stat64) == 96);
++
++static long uml_x86_32_copy_stat64(const struct kstat *stat,
++				 unsigned long destination)
++{
++	struct uml_x86_32_stat64 result = {
++		.dev = huge_encode_dev(stat->dev),
++		.broken_ino = stat->ino,
++		.mode = stat->mode,
++		.nlink = stat->nlink,
++		.uid = from_kuid_munged(current_user_ns(), stat->uid),
++		.gid = from_kgid_munged(current_user_ns(), stat->gid),
++		.rdev = huge_encode_dev(stat->rdev),
++		.size = stat->size,
++		.blksize = stat->blksize,
++		.blocks = stat->blocks,
++		.atime = stat->atime.tv_sec,
++		.atime_nsec = stat->atime.tv_nsec,
++		.mtime = stat->mtime.tv_sec,
++		.mtime_nsec = stat->mtime.tv_nsec,
++		.ctime = stat->ctime.tv_sec,
++		.ctime_nsec = stat->ctime.tv_nsec,
++		.ino = stat->ino,
++	};
++
++	return copy_to_user((void __user *)destination, &result,
++			    sizeof(result)) ? -EFAULT : 0;
++}
++
++asmlinkage long
++uml_x86_32_stat64(unsigned long filename, unsigned long destination,
++		  unsigned long unused2, unsigned long unused3,
++		  unsigned long unused4, unsigned long unused5)
++{
++	struct kstat stat;
++	long error;
++
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	error = vfs_stat((const char __user *)filename, &stat);
++	return error ? error : uml_x86_32_copy_stat64(&stat, destination);
++}
++
++asmlinkage long
++uml_x86_32_lstat64(unsigned long filename, unsigned long destination,
++		   unsigned long unused2, unsigned long unused3,
++		   unsigned long unused4, unsigned long unused5)
++{
++	struct kstat stat;
++	long error;
++
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	error = vfs_lstat((const char __user *)filename, &stat);
++	return error ? error : uml_x86_32_copy_stat64(&stat, destination);
++}
++
++asmlinkage long
++uml_x86_32_fstat64(unsigned long fd, unsigned long destination,
++		   unsigned long unused2, unsigned long unused3,
++		   unsigned long unused4, unsigned long unused5)
++{
++	struct kstat stat;
++	long error;
++
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	error = vfs_fstat(fd, &stat);
++	return error ? error : uml_x86_32_copy_stat64(&stat, destination);
++}
++
++asmlinkage long
++uml_x86_32_fstatat64(unsigned long dfd, unsigned long filename,
++		     unsigned long destination, unsigned long flags,
++		     unsigned long unused4, unsigned long unused5)
++{
++	struct kstat stat;
++	long error;
++
++	(void)unused4;
++	(void)unused5;
++	error = vfs_fstatat(dfd, (const char __user *)filename, &stat, flags);
++	return error ? error : uml_x86_32_copy_stat64(&stat, destination);
++}
++
++asmlinkage long
++uml_x86_32_get_thread_area(unsigned long descriptor_address,
++			   unsigned long unused1, unsigned long unused2,
++			   unsigned long unused3, unsigned long unused4,
++			   unsigned long unused5)
++{
++	struct uml_x86_32_user_desc __user *user_desc =
++		(void __user *)descriptor_address;
++	struct uml_x86_32_user_desc info;
++	struct uml_pt_regs *guest = &current->thread.regs.regs;
++	u32 entry;
++
++	(void)unused1;
++	(void)unused2;
++	(void)unused3;
++	(void)unused4;
++	(void)unused5;
++	if (get_user(entry, &user_desc->entry_number))
++		return -EFAULT;
++	if (entry < UML_X86_32_TLS_MIN ||
++	    entry >= UML_X86_32_TLS_MIN + UML_X86_32_TLS_ENTRIES)
++		return -EINVAL;
++	info = *uml_x86_32_tls_slot(guest, entry - UML_X86_32_TLS_MIN);
++	info.entry_number = entry;
++	return copy_to_user(user_desc, &info, sizeof(info)) ? -EFAULT : 0;
++}
+diff --git a/arch/arm64/um/x86_64_syscalls.c b/arch/arm64/um/x86_64_syscalls.c
+index 080245ce771a548546b79b6139a60b036d418907..0a47c2a37da978937041f41ef2be43f0df6c4576 100644
+--- a/arch/arm64/um/x86_64_syscalls.c
++++ b/arch/arm64/um/x86_64_syscalls.c
+@@ -20,6 +20,7 @@
+ #include <asm/ptrace.h>
+ #include <asm/syscall.h>
+ #include <asm/unistd.h>
++#include "x86_syscall_abi.h"
+ 
+ struct uml_x86_64_epoll_event {
+ 	__u32 events;
+@@ -28,42 +29,6 @@ struct uml_x86_64_epoll_event {
+ 
+ static_assert(sizeof(struct uml_x86_64_epoll_event) == 12);
+ 
+-#define UML_X86_64_O_DIRECT	00040000ULL
+-#define UML_X86_64_O_LARGEFILE	00100000ULL
+-#define UML_X86_64_O_DIRECTORY	00200000ULL
+-#define UML_X86_64_O_NOFOLLOW	00400000ULL
+-#define UML_X86_64_OPEN_ARCH_MASK	00740000ULL
+-
+-static u64 uml_x86_64_to_native_open_flags(u64 x86_flags)
+-{
+-	u64 flags = x86_flags & ~UML_X86_64_OPEN_ARCH_MASK;
+-
+-	if (x86_flags & UML_X86_64_O_DIRECT)
+-		flags |= O_DIRECT;
+-	if (x86_flags & UML_X86_64_O_LARGEFILE)
+-		flags |= O_LARGEFILE;
+-	if (x86_flags & UML_X86_64_O_DIRECTORY)
+-		flags |= O_DIRECTORY;
+-	if (x86_flags & UML_X86_64_O_NOFOLLOW)
+-		flags |= O_NOFOLLOW;
+-	return flags;
+-}
+-
+-static u64 uml_native_to_x86_64_open_flags(u64 native_flags)
+-{
+-	u64 flags = native_flags & ~UML_X86_64_OPEN_ARCH_MASK;
+-
+-	if (native_flags & O_DIRECT)
+-		flags |= UML_X86_64_O_DIRECT;
+-	if (native_flags & O_LARGEFILE)
+-		flags |= UML_X86_64_O_LARGEFILE;
+-	if (native_flags & O_DIRECTORY)
+-		flags |= UML_X86_64_O_DIRECTORY;
+-	if (native_flags & O_NOFOLLOW)
+-		flags |= UML_X86_64_O_NOFOLLOW;
+-	return flags;
+-}
+-
+ unsigned int uml_x86_64_epoll_event_size(void)
+ {
+ 	return sizeof(struct uml_x86_64_epoll_event);
+@@ -85,28 +50,47 @@ uml_x86_64_epoll_put_uevent(__poll_t revents, __u64 data,
+ 	return (struct epoll_event __user *)(x86_event + 1);
+ }
+ 
+-static long uml_x86_64_epoll_ctl(struct uml_pt_regs *regs)
++asmlinkage long uml_x86_epoll_ctl(unsigned long epfd,
++				 unsigned long operation, unsigned long fd,
++				 unsigned long event_address,
++				 unsigned long unused4,
++				 unsigned long unused5)
+ {
+ #ifdef CONFIG_EPOLL
+ 	struct uml_x86_64_epoll_event user_event;
+ 	struct epoll_event event = { };
+-	int operation = UPT_SYSCALL_ARG2(regs);
++	int op = operation;
++
++	(void)unused4;
++	(void)unused5;
+ 
+-	if (ep_op_has_event(operation)) {
++	if (ep_op_has_event(op)) {
+ 		if (copy_from_user(&user_event,
+-				   (const void __user *)UPT_SYSCALL_ARG4(regs),
++				   (const void __user *)event_address,
+ 				   sizeof(user_event)))
+ 			return -EFAULT;
+ 		event.events = (__force __poll_t)user_event.events;
+ 		event.data = user_event.data;
+ 	}
+-	return do_epoll_ctl(UPT_SYSCALL_ARG1(regs), operation,
+-			    UPT_SYSCALL_ARG3(regs), &event, false);
++	return do_epoll_ctl(epfd, op, fd, &event, false);
+ #else
++	(void)epfd;
++	(void)operation;
++	(void)fd;
++	(void)event_address;
++	(void)unused4;
++	(void)unused5;
+ 	return -ENOSYS;
+ #endif
+ }
+ 
++static long uml_x86_64_epoll_ctl(struct uml_pt_regs *regs)
++{
++	return uml_x86_epoll_ctl(UPT_SYSCALL_ARG1(regs),
++		UPT_SYSCALL_ARG2(regs), UPT_SYSCALL_ARG3(regs),
++		UPT_SYSCALL_ARG4(regs), 0, 0);
++}
++
+ struct uml_x86_64_stat {
+ 	__u64 dev;
+ 	__u64 ino;
+@@ -217,7 +201,7 @@ static long uml_x86_64_pause(void)
+ static long uml_x86_64_openat(int dfd, const char __user *path,
+ 			      unsigned long x86_flags, umode_t mode)
+ {
+-	int flags = uml_x86_64_to_native_open_flags((unsigned int)x86_flags);
++	int flags = uml_x86_to_native_open_flags((unsigned int)x86_flags);
+ 
+ 	return sys_openat(dfd, path, flags, mode);
+ }
+@@ -229,10 +213,10 @@ static long uml_x86_64_fcntl(struct uml_pt_regs *regs)
+ 	long result;
+ 
+ 	if (command == F_SETFL)
+-		argument = uml_x86_64_to_native_open_flags((unsigned int)argument);
++		argument = uml_x86_to_native_open_flags((unsigned int)argument);
+ 	result = sys_fcntl(UPT_SYSCALL_ARG1(regs), command, argument);
+ 	if (command == F_GETFL && result >= 0)
+-		result = uml_native_to_x86_64_open_flags((unsigned int)result);
++		result = uml_native_to_x86_open_flags((unsigned int)result);
+ 	return result;
+ }
+ 
+@@ -253,7 +237,7 @@ static long uml_x86_64_openat2(struct uml_pt_regs *regs)
+ 	error = copy_struct_from_user(&how, sizeof(how), user_how, size);
+ 	if (error)
+ 		return error;
+-	how.flags = uml_x86_64_to_native_open_flags(how.flags);
++	how.flags = uml_x86_to_native_open_flags(how.flags);
+ 	audit_openat2_how(&how);
+ 	if (!(how.flags & O_PATH) && force_o_largefile())
+ 		how.flags |= O_LARGEFILE;
+@@ -264,7 +248,7 @@ static long uml_x86_64_openat2(struct uml_pt_regs *regs)
+ static long uml_x86_64_open_by_handle_at(struct uml_pt_regs *regs)
+ {
+ 	unsigned int x86_flags = UPT_SYSCALL_ARG3(regs);
+-	int flags = uml_x86_64_to_native_open_flags(x86_flags);
++	int flags = uml_x86_to_native_open_flags(x86_flags);
+ 
+ 	return sys_open_by_handle_at(UPT_SYSCALL_ARG1(regs),
+ 		(struct file_handle __user *)UPT_SYSCALL_ARG2(regs), flags);
+@@ -273,7 +257,7 @@ static long uml_x86_64_open_by_handle_at(struct uml_pt_regs *regs)
+ static long uml_x86_64_pipe2(struct uml_pt_regs *regs)
+ {
+ 	unsigned int x86_flags = UPT_SYSCALL_ARG2(regs);
+-	int flags = uml_x86_64_to_native_open_flags(x86_flags);
++	int flags = uml_x86_to_native_open_flags(x86_flags);
+ 
+ 	return sys_pipe2((int __user *)UPT_SYSCALL_ARG1(regs), flags);
+ }
+@@ -281,7 +265,7 @@ static long uml_x86_64_pipe2(struct uml_pt_regs *regs)
+ static long uml_x86_64_fanotify_init(struct uml_pt_regs *regs)
+ {
+ 	unsigned int x86_flags = UPT_SYSCALL_ARG2(regs);
+-	unsigned int flags = uml_x86_64_to_native_open_flags(x86_flags);
++	unsigned int flags = uml_x86_to_native_open_flags(x86_flags);
+ 
+ 	return sys_fanotify_init(UPT_SYSCALL_ARG1(regs), flags);
+ }
+@@ -289,7 +273,7 @@ static long uml_x86_64_fanotify_init(struct uml_pt_regs *regs)
+ static long uml_x86_64_mq_open(struct uml_pt_regs *regs)
+ {
+ 	unsigned int x86_flags = UPT_SYSCALL_ARG2(regs);
+-	int flags = uml_x86_64_to_native_open_flags(x86_flags);
++	int flags = uml_x86_to_native_open_flags(x86_flags);
+ 
+ 	return sys_mq_open((const char __user *)UPT_SYSCALL_ARG1(regs), flags,
+ 		UPT_SYSCALL_ARG3(regs),
+@@ -624,117 +608,11 @@ int uml_x86_64_special_syscall(struct uml_pt_regs *regs, long *result)
+ 	return 1;
+ }
+ 
+-/* Long-mode INT 0x80 enters the i386 syscall numbering and register ABI, but
+- * does not turn the task into a 32-bit ELF personality.  Translate calls whose
+- * pointed-to UAPI data is identical on i386 and arm64.  Calls with time32,
+- * compat iovec, compat signal-frame, or split 64-bit arguments remain rejected
+- * until they have an explicit adapter.
+- */
+-int uml_x86_32_syscall_number(int syscall)
++bool uml_x86_in_compat_syscall(void)
+ {
+-	switch (syscall) {
+-	case 1: return __NR_exit;
+-	case 3: return __NR_read;
+-	case 4: return __NR_write;
+-	case 6: return __NR_close;
+-	case 20: return __NR_getpid;
+-	case 21: return __NR_mount;
+-	case 36: return __NR_sync;
+-	case 37: return __NR_kill;
+-	case 41: return __NR_dup;
+-	case 45: return __NR_brk;
+-	case 57: return __NR_setpgid;
+-	case 60: return __NR_umask;
+-	case 61: return __NR_chroot;
+-	case 64: return __NR_getppid;
+-	case 66: return __NR_setsid;
+-	case 88: return __NR_reboot;
+-	case 91: return __NR_munmap;
+-	case 96: return __NR_getpriority;
+-	case 97: return __NR_setpriority;
+-	case 118: return __NR_fsync;
+-	case 122: return __NR_uname;
+-	case 125: return __NR_mprotect;
+-	case 132: return __NR_getpgid;
+-	case 133: return __NR_fchdir;
+-	case 143: return __NR_flock;
+-	case 144: return __NR_msync;
+-	case 147: return __NR_getsid;
+-	case 148: return __NR_fdatasync;
+-	case 158: return __NR_sched_yield;
+-	case 163: return __NR_mremap;
+-	case 172: return __NR_prctl;
+-	case 183: return __NR_getcwd;
+-	case 184: return __NR_capget;
+-	case 185: return __NR_capset;
+-	case 218: return __NR_mincore;
+-	case 219: return __NR_madvise;
+-	case 220: return __NR_getdents64;
+-	case 224: return __NR_gettid;
+-	case 238: return __NR_tkill;
+-	case 241: return __NR_sched_setaffinity;
+-	case 242: return __NR_sched_getaffinity;
+-	case 252: return __NR_exit_group;
+-	case 258: return __NR_set_tid_address;
+-	case 270: return __NR_tgkill;
+-	case 295: return __NR_openat;
+-	case 296: return __NR_mkdirat;
+-	case 297: return __NR_mknodat;
+-	case 298: return __NR_fchownat;
+-	case 301: return __NR_unlinkat;
+-	case 303: return __NR_linkat;
+-	case 304: return __NR_symlinkat;
+-	case 305: return __NR_readlinkat;
+-	case 306: return __NR_fchmodat;
+-	case 307: return __NR_faccessat;
+-	case 313: return __NR_splice;
+-	case 315: return __NR_tee;
+-	case 318: return __NR_getcpu;
+-	case 327: return __NR_signalfd4;
+-	case 328: return __NR_eventfd2;
+-	case 329: return __NR_epoll_create1;
+-	case 330: return __NR_dup3;
+-	case 331: return __NR_pipe2;
+-	case 332: return __NR_inotify_init1;
+-	case 340: return __NR_prlimit64;
+-	case 344: return __NR_syncfs;
+-	case 346: return __NR_setns;
+-	case 349: return __NR_kcmp;
+-	case 350: return __NR_finit_module;
+-	case 353: return __NR_renameat2;
+-	case 354: return __NR_seccomp;
+-	case 355: return __NR_getrandom;
+-	case 356: return __NR_memfd_create;
+-	case 359: return __NR_socket;
+-	case 360: return __NR_socketpair;
+-	case 361: return __NR_bind;
+-	case 362: return __NR_connect;
+-	case 363: return __NR_listen;
+-	case 364: return __NR_accept4;
+-	case 367: return __NR_getsockname;
+-	case 368: return __NR_getpeername;
+-	case 369: return __NR_sendto;
+-	case 371: return __NR_recvfrom;
+-	case 373: return __NR_shutdown;
+-	case 375: return __NR_membarrier;
+-	case 376: return __NR_mlock2;
+-	case 377: return __NR_copy_file_range;
+-	case 380: return __NR_pkey_mprotect;
+-	case 381: return __NR_pkey_alloc;
+-	case 382: return __NR_pkey_free;
+-	case 383: return __NR_statx;
+-	case 386: return __NR_rseq;
+-	case 403: return __NR_clock_gettime;
+-	case 406: return __NR_clock_getres;
+-	case 407: return __NR_clock_nanosleep;
+-	case 422: return __NR_futex;
+-	case 435: return __NR_clone3;
+-	case 437: return __NR_openat2;
+-	case 438: return __NR_pidfd_getfd;
+-	case 439: return __NR_faccessat2;
+-	case 441: return __NR_epoll_pwait2;
+-	default: return -1;
+-	}
++	struct pt_regs *regs = current_pt_regs();
++
++	return UPT_X86_64_COMPAT_SYSCALL(&regs->regs);
+ }
+ 
+ #define UML_ARCH_SET_GS 0x1001
+diff --git a/arch/arm64/um/x86_syscall_abi.h b/arch/arm64/um/x86_syscall_abi.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b26014cae20135276b4b1304f3bfb77b6f4d18d5
+--- /dev/null
++++ b/arch/arm64/um/x86_syscall_abi.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __UM_ARM64_X86_SYSCALL_ABI_H
++#define __UM_ARM64_X86_SYSCALL_ABI_H
++
++#include <linux/linkage.h>
++#include <linux/fcntl.h>
++#include <linux/types.h>
++
++/* x86 and arm64 assign these open flags to different bits. */
++#define UML_X86_O_DIRECT	00040000ULL
++#define UML_X86_O_LARGEFILE	00100000ULL
++#define UML_X86_O_DIRECTORY	00200000ULL
++#define UML_X86_O_NOFOLLOW	00400000ULL
++#define UML_X86_OPEN_ARCH_MASK	00740000ULL
++
++static inline u64 uml_x86_to_native_open_flags(u64 x86_flags)
++{
++	u64 flags = x86_flags & ~UML_X86_OPEN_ARCH_MASK;
++
++	if (x86_flags & UML_X86_O_DIRECT)
++		flags |= O_DIRECT;
++	if (x86_flags & UML_X86_O_LARGEFILE)
++		flags |= O_LARGEFILE;
++	if (x86_flags & UML_X86_O_DIRECTORY)
++		flags |= O_DIRECTORY;
++	if (x86_flags & UML_X86_O_NOFOLLOW)
++		flags |= O_NOFOLLOW;
++	return flags;
++}
++
++static inline u64 uml_native_to_x86_open_flags(u64 native_flags)
++{
++	u64 flags = native_flags & ~UML_X86_OPEN_ARCH_MASK;
++
++	if (native_flags & O_DIRECT)
++		flags |= UML_X86_O_DIRECT;
++	if (native_flags & O_LARGEFILE)
++		flags |= UML_X86_O_LARGEFILE;
++	if (native_flags & O_DIRECTORY)
++		flags |= UML_X86_O_DIRECTORY;
++	if (native_flags & O_NOFOLLOW)
++		flags |= UML_X86_O_NOFOLLOW;
++	return flags;
++}
++
++#define UML_X86_32_SYSCALL_ADAPTER(name) \
++	asmlinkage long name(unsigned long, unsigned long, unsigned long, \
++		unsigned long, unsigned long, unsigned long)
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_clone);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_epoll_ctl);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_fadvise64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_fadvise64_64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_fallocate);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_fstat64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_fstatat64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_ftruncate64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_get_thread_area);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_lstat64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_mmap);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_old_fstat);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_old_lstat);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_old_stat);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_open);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_openat);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_pread64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_pwrite64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_readahead);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_rt_sigreturn);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_set_thread_area);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_sigreturn);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_stat64);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_sync_file_range);
++UML_X86_32_SYSCALL_ADAPTER(uml_x86_32_truncate64);
++#undef UML_X86_32_SYSCALL_ADAPTER
++
++#endif
+diff --git a/arch/arm64/um/x86_syscall_tables.c b/arch/arm64/um/x86_syscall_tables.c
+index eee25b1ba9e6fc18f88a0f1312f76d25a931a598..0dbb3fe44d9a8504c9728870c56911a41d6d3211 100644
+--- a/arch/arm64/um/x86_syscall_tables.c
++++ b/arch/arm64/um/x86_syscall_tables.c
+@@ -5,6 +5,7 @@
+ #include <linux/sys.h>
+ #include <asm/syscall.h>
+ #include <asm/unistd.h>
++#include "x86_syscall_abi.h"
+ 
+ extern asmlinkage long sys_ni_syscall(unsigned long, unsigned long,
+ 		unsigned long, unsigned long, unsigned long, unsigned long);
+@@ -30,3 +31,52 @@ uml_x86_64_sys_call_table[UML_X86_64_NR_SYSCALLS] ____cacheline_aligned = {
+ };
+ #undef __SYSCALL
+ #undef __SYSCALL_NORETURN
++
++/* The generic compat layer supplies pointer and time structure translation.
++ * x86-only entry points are replaced below by slice-owned adapters as they
++ * operate on the translated register file or split i386 arguments.
++ */
++#define compat_sys_ia32_clone uml_x86_32_clone
++#define compat_sys_ia32_fstat64 uml_x86_32_fstat64
++#define compat_sys_ia32_fstatat64 uml_x86_32_fstatat64
++#define compat_sys_ia32_lstat64 uml_x86_32_lstat64
++#define compat_sys_ia32_mmap uml_x86_32_mmap
++#define compat_sys_ia32_stat64 uml_x86_32_stat64
++#define compat_sys_rt_sigreturn uml_x86_32_rt_sigreturn
++#define compat_sys_sigreturn uml_x86_32_sigreturn
++#define sys_epoll_ctl uml_x86_epoll_ctl
++#define compat_sys_open uml_x86_32_open
++#define compat_sys_openat uml_x86_32_openat
++#define sys_fstat uml_x86_32_old_fstat
++#define sys_get_thread_area uml_x86_32_get_thread_area
++#define sys_ia32_fadvise64 uml_x86_32_fadvise64
++#define sys_ia32_fadvise64_64 uml_x86_32_fadvise64_64
++#define sys_ia32_fallocate uml_x86_32_fallocate
++#define sys_ia32_ftruncate64 uml_x86_32_ftruncate64
++#define sys_ia32_pread64 uml_x86_32_pread64
++#define sys_ia32_pwrite64 uml_x86_32_pwrite64
++#define sys_ia32_readahead uml_x86_32_readahead
++#define sys_ia32_sync_file_range uml_x86_32_sync_file_range
++#define sys_ia32_truncate64 uml_x86_32_truncate64
++#define sys_lstat uml_x86_32_old_lstat
++#define sys_set_thread_area uml_x86_32_set_thread_area
++#define sys_stat uml_x86_32_old_stat
++
++#define __SYSCALL_NORETURN __SYSCALL
++#define __SYSCALL_COMPAT_NORETURN(nr, native, compat) __SYSCALL(nr, compat)
++#define __SYSCALL_WITH_COMPAT(nr, native, compat) __SYSCALL(nr, compat)
++#define __SYSCALL(nr, sym) \
++	extern asmlinkage long sym(unsigned long, unsigned long, unsigned long, \
++		unsigned long, unsigned long, unsigned long);
++#include "x86_syscalls_32.h"
++#undef __SYSCALL
++
++#define __SYSCALL(nr, sym) [nr] = sym,
++const sys_call_ptr_t
++uml_x86_32_sys_call_table[UML_X86_32_NR_SYSCALLS] ____cacheline_aligned = {
++#include "x86_syscalls_32.h"
++};
++#undef __SYSCALL
++#undef __SYSCALL_WITH_COMPAT
++#undef __SYSCALL_COMPAT_NORETURN
++#undef __SYSCALL_NORETURN
+diff --git a/arch/um/include/asm/compat.h b/arch/um/include/asm/compat.h
+index b70b8823331e8b3b018af8fd5d24772cd96f79b7..624869cfb2a7f708b51fea141d9aba64df31e9b7 100644
+--- a/arch/um/include/asm/compat.h
++++ b/arch/um/include/asm/compat.h
+@@ -35,6 +35,17 @@ static inline int is_compat_thread(struct thread_info *thread)
+ {
+ 	return test_ti_thread_flag(thread, TIF_32BIT);
+ }
++
++#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++bool uml_x86_in_compat_syscall(void);
++
++static inline bool in_compat_syscall(void)
++{
++	return is_compat_task() || uml_x86_in_compat_syscall();
++}
++#define in_compat_syscall in_compat_syscall
++#define compat_need_64bit_alignment_fixup in_compat_syscall
++#endif
+ #endif
+ 
+ #endif
+diff --git a/arch/um/include/asm/thread_info.h b/arch/um/include/asm/thread_info.h
+index bc38f7f3f1bea6c5fe40864343a26cb15f32b7cc..19d22c559f2a1456cf9efdc4fc897a85b061ca1f 100644
+--- a/arch/um/include/asm/thread_info.h
++++ b/arch/um/include/asm/thread_info.h
+@@ -47,6 +47,9 @@ struct thread_info {
+ #ifdef CONFIG_COMPAT
+ #define TIF_32BIT		12	/* 32-bit userspace task */
+ #endif
++#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++#define TIF_SYSCALL_USER_DISPATCH 13	/* syscall user dispatch active */
++#endif
+ #ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+ #define TIF_TAGGED_ADDR		14	/* tagged-address ABI enabled */
+ #endif
+@@ -64,6 +67,9 @@ struct thread_info {
+ #ifdef CONFIG_COMPAT
+ #define _TIF_32BIT		(1 << TIF_32BIT)
+ #endif
++#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++#define _TIF_SYSCALL_USER_DISPATCH (1 << TIF_SYSCALL_USER_DISPATCH)
++#endif
+ 
+ #define _TIF_WORK_MASK		(_TIF_NEED_RESCHED | _TIF_SIGPENDING | _TIF_NOTIFY_SIGNAL | \
+ 				 _TIF_NOTIFY_RESUME)
+diff --git a/arch/um/include/shared/kern_util.h b/arch/um/include/shared/kern_util.h
+index da49b319b8d0c3ff03a9a29504bd3d6c3720a8a3..4f94a043ff6518da1eb331931e677e96f2ebe5bb 100644
+--- a/arch/um/include/shared/kern_util.h
++++ b/arch/um/include/shared/kern_util.h
+@@ -68,6 +68,7 @@ extern void do_uml_exitcalls(void);
+  */
+ extern int __uml_cant_sleep(void);
+ extern int get_current_pid(void);
++extern int current_is_x86_32_userspace(void);
+ extern int copy_from_user_proc(void *to, void *from, int size);
+ extern char *uml_strdup(const char *string);
+ int uml_need_resched(void);
+diff --git a/arch/um/include/uapi/asm/fcntl.h b/arch/um/include/uapi/asm/fcntl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3a575028b550cb13e86a4d106c175ccad3ea0e6
+--- /dev/null
++++ b/arch/um/include/uapi/asm/fcntl.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_ASM_UM_FCNTL_H
++#define _UAPI_ASM_UM_FCNTL_H
++
++/* The dedicated compatibility slice exposes the x86 open-flag ABI. */
++#include <asm-generic/fcntl.h>
++
++#endif
+diff --git a/arch/um/include/uapi/asm/signal.h b/arch/um/include/uapi/asm/signal.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3548f941b5af59cc04f7e667c527f6e43b1f9a85
+--- /dev/null
++++ b/arch/um/include/uapi/asm/signal.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_ASM_UM_SIGNAL_H
++#define _UAPI_ASM_UM_SIGNAL_H
++
++#define SA_RESTORER 0x04000000
++
++#define MINSIGSTKSZ 2048
++#define SIGSTKSZ 8192
++
++#include <asm-generic/signal.h>
++
++#endif
+diff --git a/arch/um/kernel/ptrace.c b/arch/um/kernel/ptrace.c
+index 79a25e436086aed18bd760f68efb87a77e18586e..980cb4daeef7de8a48034a42cd2a5759f12fcff1 100644
+--- a/arch/um/kernel/ptrace.c
++++ b/arch/um/kernel/ptrace.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/audit.h>
++#include <linux/compat.h>
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
+ #include <linux/uaccess.h>
+@@ -110,6 +111,14 @@ long arch_ptrace(struct task_struct *child, long request,
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_COMPAT
++long compat_arch_ptrace(struct task_struct *child, compat_long_t request,
++		       compat_ulong_t addr, compat_ulong_t data)
++{
++	return compat_ptrace_request(child, request, addr, data);
++}
++#endif
++
+ static void send_sigtrap(struct uml_pt_regs *regs, int error_code)
+ {
+ 	/* Send us the fake SIGTRAP */
+diff --git a/arch/um/kernel/skas/process.c b/arch/um/kernel/skas/process.c
+index 705b9ca9d065199f8c0e288e93eccbccf50dd8d2..3578f84851a571004edecacfae919460c31e0bcc 100644
+--- a/arch/um/kernel/skas/process.c
++++ b/arch/um/kernel/skas/process.c
+@@ -69,6 +69,15 @@ unsigned long current_tls(void)
+ 	return current->thread.arch.tpidr_el0;
+ }
+ 
++int current_is_x86_32_userspace(void)
++{
++#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++	return test_thread_flag(TIF_32BIT);
++#else
++	return 0;
++#endif
++}
++
+ void current_set_tls(unsigned long tls)
+ {
+ 	current->thread.arch.tpidr_el0 = tls;
+diff --git a/arch/um/kernel/skas/syscall.c b/arch/um/kernel/skas/syscall.c
+index 1309cdaa33ac42c16fc89916d61d7cb64690347e..dbd286c05aaebd6ca678e31dcb4ceb037d17b740 100644
+--- a/arch/um/kernel/skas/syscall.c
++++ b/arch/um/kernel/skas/syscall.c
+@@ -6,6 +6,7 @@
+ #include <linux/kernel.h>
+ #include <linux/ptrace.h>
+ #include <linux/seccomp.h>
++#include <linux/syscall_user_dispatch.h>
+ #include <kern_util.h>
+ #include <sysdep/ptrace.h>
+ #include <sysdep/ptrace_user.h>
+@@ -71,6 +72,11 @@ void handle_syscall(struct uml_pt_regs *r)
+ 	UPT_SYSCALL_NR(r) = UPT_SYSCALL_ARCH_NR(r);
+ 	if (UPT_SYSCALL_PRESET_ENOSYS(r))
+ 		PT_REGS_SET_SYSCALL_RETURN(regs, -ENOSYS);
++	if (test_syscall_work(SYSCALL_USER_DISPATCH) &&
++	    syscall_user_dispatch(regs)) {
++		current->syscall_dispatch.on_dispatch = false;
++		return;
++	}
+ 
+ 	if (syscall_trace_enter(regs))
+ 		goto out;
+@@ -89,12 +95,10 @@ void handle_syscall(struct uml_pt_regs *r)
+ 			goto out;
+ 		}
+ 	}
+-	if (!compat && syscall == 158) {
++	if ((!compat && syscall == 158) || (compat && syscall == 384)) {
+ 		PT_REGS_SET_SYSCALL_RETURN(regs, uml_x86_64_arch_prctl(r));
+ 		goto out;
+ 	}
+-	if (compat)
+-		syscall = uml_x86_32_syscall_number(syscall);
+ 
+ 	/*
+ 	 * If no time passes, then sched_yield may not actually yield, causing
+diff --git a/arch/um/os-Darwin/skas/process.c b/arch/um/os-Darwin/skas/process.c
+index 75091df1b171906e6b18a402da77ed221fcde2b0..5015e543a262b422357fd9b14c0edc14b0ce1c9f 100644
+--- a/arch/um/os-Darwin/skas/process.c
++++ b/arch/um/os-Darwin/skas/process.c
+@@ -471,6 +471,10 @@ void userspace(struct uml_pt_regs *registers)
+ 		 * scheduler changes mm; map/protect/unmap rebuild affected slots.
+ 		 */
+ 		registers->is_user = 1;
++#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
++		upt_x86_32_set_task_mode(registers,
++					 current_is_x86_32_userspace());
++#endif
+ 		guest_tls = current_tls();
+ 		/* Snapshot before polling so an IPI racing with the poll remains
+ 		 * visible to the translated-block check.  Polling may migrate this
+diff --git a/include/linux/syscall_user_dispatch.h b/include/linux/syscall_user_dispatch.h
+index 3858a6ffdd5c84afe84edf55f24fa1464492629f..39bd90f16dd435e18b66bbf8c399badfc5be744b 100644
+--- a/include/linux/syscall_user_dispatch.h
++++ b/include/linux/syscall_user_dispatch.h
+@@ -8,7 +8,11 @@
+ #include <linux/thread_info.h>
+ #include <linux/syscall_user_dispatch_types.h>
+ 
+-#ifdef CONFIG_GENERIC_ENTRY
++#ifdef CONFIG_SYSCALL_USER_DISPATCH
++
++struct pt_regs;
++
++bool syscall_user_dispatch(struct pt_regs *regs);
+ 
+ int set_syscall_user_dispatch(unsigned long mode, unsigned long offset,
+ 			      unsigned long len, char __user *selector);
+@@ -46,6 +50,6 @@ static inline int syscall_user_dispatch_set_config(struct task_struct *task,
+ 	return -EINVAL;
+ }
+ 
+-#endif /* CONFIG_GENERIC_ENTRY */
++#endif /* CONFIG_SYSCALL_USER_DISPATCH */
+ 
+ #endif /* _SYSCALL_USER_DISPATCH_H */
+diff --git a/include/linux/syscall_user_dispatch_types.h b/include/linux/syscall_user_dispatch_types.h
+index 3be36b06c7d709b90fae7d6ee05fd907680b0610..c0bdd4f760d3e97ebf1abd060be5e89d77d5f5cd 100644
+--- a/include/linux/syscall_user_dispatch_types.h
++++ b/include/linux/syscall_user_dispatch_types.h
+@@ -4,7 +4,7 @@
+ 
+ #include <linux/types.h>
+ 
+-#ifdef CONFIG_GENERIC_ENTRY
++#ifdef CONFIG_SYSCALL_USER_DISPATCH
+ 
+ struct syscall_user_dispatch {
+ 	char __user	*selector;
+diff --git a/kernel/entry/Makefile b/kernel/entry/Makefile
+index 2333d70802e4457dfa61a142230fbfc477c43ca4..403023f33755275ac70a5e8d5b89b46301101e8d 100644
+--- a/kernel/entry/Makefile
++++ b/kernel/entry/Makefile
+@@ -13,5 +13,6 @@ CFLAGS_REMOVE_common.o	 = -fstack-protector -fstack-protector-strong
+ CFLAGS_common.o		+= -fno-stack-protector
+ 
+ obj-$(CONFIG_GENERIC_IRQ_ENTRY) 	+= common.o
+-obj-$(CONFIG_GENERIC_SYSCALL) 		+= syscall-common.o syscall_user_dispatch.o
++obj-$(CONFIG_GENERIC_SYSCALL) 		+= syscall-common.o
++obj-$(CONFIG_SYSCALL_USER_DISPATCH) 	+= syscall_user_dispatch.o
+ obj-$(CONFIG_VIRT_XFER_TO_GUEST_WORK)	+= virt.o
+diff --git a/net/ethtool/ioctl.c b/net/ethtool/ioctl.c
+index 9431e305b2333f4e99464f59ff3d591c4a658d2a..27f7331a7aa615ca269c838118a54bc2d86c4f1b 100644
+--- a/net/ethtool/ioctl.c
++++ b/net/ethtool/ioctl.c
+@@ -844,6 +844,7 @@ ethtool_rxnfc_copy_from_compat(struct ethtool_rxnfc *rxnfc,
+ 	 * On non-x86, no conversion should be needed.
+ 	 */
+ 	BUILD_BUG_ON(!IS_ENABLED(CONFIG_X86_64) &&
++		     !IS_ENABLED(CONFIG_UML_X86_64_USERSPACE_ONLY) &&
+ 		     sizeof(struct compat_ethtool_rxnfc) !=
+ 		     sizeof(struct ethtool_rxnfc));
+ 	BUILD_BUG_ON(offsetof(struct compat_ethtool_rxnfc, fs.m_ext) +

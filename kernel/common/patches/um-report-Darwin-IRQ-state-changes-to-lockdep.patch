@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Sun, 27 Sep 2026 03:40:59 +0900
+Subject: [PATCH] um: report Darwin IRQ state changes to lockdep
+
+Lockdep keeps its own per-CPU record of whether hardirqs are enabled,
+which local_irq_*() update together with the logical IRQ state. The
+Darwin host layer changes that state directly wherever it runs interrupt
+work: the host signal handler, the cooperative timer deadline, the IPI
+drain, the user-mode return loop and the idle wait. None of them told
+lockdep, and um_set_signals_trace(), which UML_SETJMP uses to restore a
+saved state, did not trace either.
+
+Lockdep therefore recorded every timer tick, IPI and host signal as
+running with hardirqs enabled, and every lockdep_assert_irqs_disabled()
+in interrupt code warned: ct_irq_enter(), rcu_sched_clock_irq(), the
+tick code, the softirq and call-function paths, and SLUB's freelist
+update. The user-mode return loop also enabled IRQs behind lockdep's
+back, so __local_bh_enable_ip() later warned that they were disabled.
+Lock usage classification reads the real IRQ state at each acquisition
+and was unaffected, but these false warnings would bury a real one.
+
+Report each such change as the generic wrappers do, a disable after it
+and an enable before it, and trace um_set_signals_trace() as the Linux
+host does. The idle loop tells lockdep that hardirqs are enabled for the
+wait, as a native CPU waits for an interrupt with them enabled; the
+interrupt work that ends a Darwin idle wait runs with them disabled, so
+arch_cpu_idle() reports them disabled around it, as interrupt entry
+would. The reports compile away without CONFIG_TRACE_IRQFLAGS.
+---
+ arch/um/kernel/process.c         | 13 +++++++++
+ arch/um/os-Darwin/internal.h     | 45 ++++++++++++++++++++++++++++++++
+ arch/um/os-Darwin/signal.c       | 24 ++++++++++++-----
+ arch/um/os-Darwin/skas/process.c |  2 +-
+ arch/um/os-Darwin/smp.c          |  4 +--
+ arch/um/os-Darwin/time.c         |  4 +--
+ 6 files changed, 80 insertions(+), 12 deletions(-)
+
+diff --git a/arch/um/kernel/process.c b/arch/um/kernel/process.c
+index 838272e9b62f582c94227f216f0b8ca2943ce8a8..9489651287b3d7fbe264d32eaeeb8977954a5a95 100644
+--- a/arch/um/kernel/process.c
++++ b/arch/um/kernel/process.c
+@@ -241,7 +241,20 @@ void um_idle_sleep(void)
+ 
+ void arch_cpu_idle(void)
+ {
++#ifdef UML_HOST_DARWIN
++	/*
++	 * ct_cpuidle_enter() has told lockdep that hardirqs are enabled for the
++	 * wait, as a native CPU waits for an interrupt with them enabled.  Darwin
++	 * runs the timer, IPI and I/O work that ends the wait inside
++	 * um_idle_sleep() with them still disabled, as interrupt entry would, so
++	 * report them disabled until it returns.
++	 */
++	trace_hardirqs_off();
+ 	um_idle_sleep();
++	trace_hardirqs_on();
++#else
++	um_idle_sleep();
++#endif
+ }
+ 
+ void arch_cpu_idle_prepare(void)
+diff --git a/arch/um/os-Darwin/internal.h b/arch/um/os-Darwin/internal.h
+index 3342eb1f97a45c301ae43d1540f72cf0957f3bdb..340e3e3f3341eb845b4554d1479be36e816c4d33 100644
+--- a/arch/um/os-Darwin/internal.h
++++ b/arch/um/os-Darwin/internal.h
+@@ -5,9 +5,54 @@
+ #include <pthread.h>
+ #include <signal.h>
+ #include <sysdep/archsetjmp.h>
++#include <os.h>
+ 
+ #define DARWIN_IPI_SIGNAL SIGUSR1
+ 
++/*
++ * Lockdep keeps its own record of each CPU's hardirq state, which
++ * local_irq_*() update alongside the logical IRQ state in signal.c.  A Darwin
++ * path which masks or restores that state directly, to run a host signal, a
++ * timer deadline or an IPI, reports the change here as the generic wrappers
++ * would: a disable after it happens and an enable before it happens.
++ * Otherwise lockdep keeps the interrupted context's state inside interrupt
++ * handlers.  Without CONFIG_TRACE_IRQFLAGS these compile to nothing.
++ */
++static inline void darwin_trace_irqs_off(int was_enabled)
++{
++	if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && was_enabled)
++		um_trace_signals_off();
++}
++
++static inline void darwin_trace_irqs_on(int enabling)
++{
++	if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && enabling)
++		um_trace_signals_on();
++}
++
++/* Mask the logical IRQs and report it; returns the state to restore. */
++static inline int darwin_mask_irqs_trace(void)
++{
++	int previous = um_set_signals(0);
++
++	darwin_trace_irqs_off(previous);
++	return previous;
++}
++
++/* Report and restore the state darwin_mask_irqs_trace() returned. */
++static inline void darwin_restore_irqs_trace(int previous)
++{
++	darwin_trace_irqs_on(previous);
++	um_set_signals(previous);
++}
++
++static inline void darwin_unblock_signals_trace(void)
++{
++	if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && !um_get_signals())
++		um_trace_signals_on();
++	unblock_signals();
++}
++
+ int darwin_task_shutdown_requested(void);
+ int darwin_reserve_embedded_thread(void);
+ void darwin_release_embedded_thread(void);
+diff --git a/arch/um/os-Darwin/signal.c b/arch/um/os-Darwin/signal.c
+index 445785ad9f7d919d26afa87b5cf8992dacfdba75..757777fb3aca3f35797b51a887eb284756787ca8 100644
+--- a/arch/um/os-Darwin/signal.c
++++ b/arch/um/os-Darwin/signal.c
+@@ -221,16 +221,16 @@ static void hard_handler(int signal, siginfo_t *info, void *pointer)
+ 			state->alarm_pending = 1;
+ 			return;
+ 		}
+-		block_signals();
++		previous = darwin_mask_irqs_trace();
+ 		state->alarm_pending = 0;
+ 		state->alarm_active = 1;
+ 		run_timer(context);
+ 		state->alarm_active = 0;
+-		um_set_signals(previous);
++		darwin_restore_irqs_trace(previous);
+ 	} else {
+-		block_signals();
++		previous = darwin_mask_irqs_trace();
+ 		common_signal_handler(signal, info, context);
+-		um_set_signals(previous);
++		darwin_restore_irqs_trace(previous);
+ 	}
+ 	errno = saved_errno;
+ }
+@@ -238,17 +238,18 @@ static void hard_handler(int signal, siginfo_t *info, void *pointer)
+ void deliver_alarm(void)
+ {
+ 	struct darwin_signal_state *state = local_signal_state();
++	int previous;
+ 
+ 	if (!state->enabled || state->alarm_active) {
+ 		state->alarm_pending = 1;
+ 		return;
+ 	}
+-	block_signals();
++	previous = darwin_mask_irqs_trace();
+ 	state->alarm_pending = 0;
+ 	state->alarm_active = 1;
+ 	run_timer(NULL);
+ 	state->alarm_active = 0;
+-	um_set_signals(1);
++	darwin_restore_irqs_trace(previous);
+ }
+ 
+ void timer_set_signal_handler(void)
+@@ -382,7 +383,16 @@ int um_set_signals(int enable)
+ 
+ int um_set_signals_trace(int enable)
+ {
+-	return um_set_signals(enable);
++	int previous = um_get_signals();
++
++	if (enable) {
++		darwin_trace_irqs_on(!previous);
++		unblock_signals();
++	} else {
++		block_signals();
++		darwin_trace_irqs_off(previous);
++	}
++	return previous;
+ }
+ 
+ void block_signals_hard(void)
+diff --git a/arch/um/os-Darwin/skas/process.c b/arch/um/os-Darwin/skas/process.c
+index e8a3ef4ed1d507dbb487647144e0280c97220d7e..e76a57d9be49d6841476b60eeaecd203b00a2482 100644
+--- a/arch/um/os-Darwin/skas/process.c
++++ b/arch/um/os-Darwin/skas/process.c
+@@ -409,7 +409,7 @@ void userspace(struct uml_pt_regs *registers)
+ 		 * user mode; do the equivalent explicitly before both guest execution
+ 		 * and the syscall entry which follows it.
+ 		 */
+-		unblock_signals();
++		darwin_unblock_signals_trace();
+ 
+ 		current_mm_sync();
+ 		/* The active mapping generation is the process's live address space. Linux
+diff --git a/arch/um/os-Darwin/smp.c b/arch/um/os-Darwin/smp.c
+index fdcd611582555b1b5427e47f8af1de790c4821cf..ccb63c8552d74dd9111197b20604b8035c5181d7 100644
+--- a/arch/um/os-Darwin/smp.c
++++ b/arch/um/os-Darwin/smp.c
+@@ -214,7 +214,7 @@ static void drain_ipis(void)
+ 	 * guest boundary, so provide that outer save/disable/restore pairing in
+ 	 * both cases.
+ 	 */
+-	previous = um_set_signals(0);
++	previous = darwin_mask_irqs_trace();
+ 	/*
+ 	 * A sender leaves one pipe edge when the target is in host kernel or idle
+ 	 * code.  Consume that edge whenever the corresponding pending mask is
+@@ -225,7 +225,7 @@ static void drain_ipis(void)
+ 	darwin_ipi_idle_drain();
+ 	pending = __atomic_exchange_n(&pending_ipis[cpu], 0, __ATOMIC_ACQUIRE);
+ 	uml_ipi_handler_mask(pending);
+-	um_set_signals(previous);
++	darwin_restore_irqs_trace(previous);
+ }
+ 
+ /*
+diff --git a/arch/um/os-Darwin/time.c b/arch/um/os-Darwin/time.c
+index b21584641a57a3033c85f577b38e80a532063009..8eedfe75bdc319def9a0b83eb1ce25094560b51b 100644
+--- a/arch/um/os-Darwin/time.c
++++ b/arch/um/os-Darwin/time.c
+@@ -160,7 +160,7 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
+ 		return;
+ 	now = (unsigned long long)os_nsecs();
+ 	if (consume_expired_timer(state, now)) {
+-		int previous = um_set_signals(0);
++		int previous = darwin_mask_irqs_trace();
+ 
+ 		/*
+ 		 * Darwin does not provide Linux-style per-thread SIGIO ownership.
+@@ -172,7 +172,7 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
+ 		if (cpu == 0)
+ 			sigio_handler(SIGIO, NULL, registers, NULL);
+ 		timer_handler(SIGALRM, NULL, registers);
+-		um_set_signals(previous);
++		darwin_restore_irqs_trace(previous);
+ 	}
+ }
+ 

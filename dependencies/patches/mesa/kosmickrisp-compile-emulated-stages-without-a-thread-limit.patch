@@ -1,0 +1,2776 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Mon, 7 Sep 2026 20:34:49 +0900
+Subject: [PATCH] kosmickrisp: compile emulated stages without a thread limit
+
+A compute pipeline built with a small maxTotalThreadsPerThreadgroup
+miscompiles a large kernel. A value that every thread of the dispatch
+computes identically is correct for the first eight threads of each SIMD
+group and zero for the rest: a texture handle loaded from an argument buffer
+samples zero, and a patch vertex loaded from the tessellation control output
+reads zero, while the memory being read is intact. Which kernels are affected
+depends on how many values are live at once, so dropping a texture lookup,
+storing each result as soon as it is produced, or any unrelated change to the
+emitted code moves the failure to another shader instead of removing it. The
+same MSL compiles correctly once the limit is raised or left unset.
+
+The stages a graphics pipeline emulates in compute inline the whole
+application shader, and their threadgroup size is a driver constant rather
+than something the application asked for, so those are exactly the pipelines
+that promise Metal a small threadgroup for a large kernel. Emulated
+tessellation evaluation loses a sampled texel of a dynamically indexed
+sampler array, and an emulated evaluation stage feeding a passthrough
+geometry shader reads zeroed patch vertices and rasterizes a different image
+than the hardware post-tessellation path.
+
+Compile those pipelines without a thread limit, and record it as
+KK_WORKAROUND_16 so it can be disabled. Application compute shaders keep the
+threadgroup size they declare, which is the size Metal has to honour.
+
+Add two KosmicKrisp tests: one draws isolines through a tessellation
+evaluation shader that indexes a sampler array with four indices read from
+its input records, and one renders all three tessellation domains with and
+without a passthrough geometry shader and compares the images.
+---
+ docs/drivers/kosmickrisp/workarounds.rst      |  29 +
+ src/kosmickrisp/bridge/mtl_compiler.m         |   5 +-
+ src/kosmickrisp/vulkan/kk_shader.c            |  48 +-
+ src/kosmickrisp/vulkan/meson.build            |  28 +
+ .../tests/tes_sampler_shaders/dynamic.tese    |  39 +
+ .../tests/tes_sampler_shaders/dynamic.tese.h  | 137 ++++
+ .../tests/tes_sampler_shaders/generate.sh     |   2 +-
+ .../tess_passthrough_shaders/generate.sh      |   8 +
+ .../tess_passthrough_shaders/isolines.tese    |  29 +
+ .../tess_passthrough_shaders/isolines.tese.h  | 114 +++
+ .../tests/tess_passthrough_shaders/lines.geom |  24 +
+ .../tess_passthrough_shaders/lines.geom.h     |  57 ++
+ .../tess_passthrough_shaders/passthrough.frag |   9 +
+ .../passthrough.frag.h                        |  20 +
+ .../tess_passthrough_shaders/passthrough.tesc |  30 +
+ .../passthrough.tesc.h                        |  88 +++
+ .../tess_passthrough_shaders/passthrough.vert |  11 +
+ .../passthrough.vert.h                        |  52 ++
+ .../tests/tess_passthrough_shaders/quads.tese |  29 +
+ .../tess_passthrough_shaders/quads.tese.h     | 114 +++
+ .../tess_passthrough_shaders/triangles.geom   |  24 +
+ .../tess_passthrough_shaders/triangles.geom.h |  57 ++
+ .../tests/tess_passthrough_shaders/tris.tese  |  28 +
+ .../tess_passthrough_shaders/tris.tese.h      | 107 +++
+ .../test_tes_sampler_dynamic_indexing.cpp     | 682 ++++++++++++++++++
+ .../tests/test_tess_passthrough_geometry.cpp  | 664 +++++++++++++++++
+ 26 files changed, 2422 insertions(+), 13 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese
+ create mode 100644 src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese.h
+ create mode 100755 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/generate.sh
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese
+ create mode 100644 src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/test_tes_sampler_dynamic_indexing.cpp
+ create mode 100644 src/kosmickrisp/vulkan/tests/test_tess_passthrough_geometry.cpp
+
+diff --git a/docs/drivers/kosmickrisp/workarounds.rst b/docs/drivers/kosmickrisp/workarounds.rst
+index 0f2057716dadb7792a1940fb3b5a777a77784855..8248ca1636417559b5ad7f6824277d8e682eba70 100644
+--- a/docs/drivers/kosmickrisp/workarounds.rst
++++ b/docs/drivers/kosmickrisp/workarounds.rst
+@@ -49,6 +49,35 @@ info on what was updated.
+ Workarounds
+ ===========
+ 
++KK_WORKAROUND_16
++----------------
++| macOS version: 26.x
++| Metal ticket: Not reported
++| Metal ticket status:
++| CTS test failure: ``dEQP-GL45-ES31.functional.shaders.opaque_type_indexing.sampler.dynamically_uniform.tessellation_evaluation.*``, ``dEQP-GL45-ES31.functional.tessellation_geometry_interaction.render.passthrough.tessellate_*_passthrough_geometry_no_change``
++| Comments:
++
++A compute pipeline built with a small ``maxTotalThreadsPerThreadgroup``
++miscompiles a large kernel: a value that every thread computes identically
++comes back correct for the first eight threads of each SIMD group and as zero
++for the rest, so a sampled texel or a loaded patch vertex silently becomes
++zero. Whether a given kernel is affected depends on how many values are live
++at once, which is why removing one texture lookup, storing each result as soon
++as it is produced, or any unrelated change to the emitted code moves the
++failure to a different shader instead of removing it. Raising the limit, or
++leaving it unset, compiles the same MSL correctly.
++
++The stages a graphics pipeline emulates in compute - vertex, tessellation
++control and evaluation, geometry, transform feedback and line rasterization -
++inline the whole application shader and are launched with a threadgroup size
++the driver picks, not one the application asked for. Compile them without a
++thread limit. Application compute shaders keep the size they declare, which is
++the size Metal has to honour. Disabling this workaround restores the launch
++threadgroup size as the compiled limit.
++
++| Log:
++| 2026-09-07: Workaround implemented
++
+ KK_WORKAROUND_15
+ ----------------
+ | macOS version: 26.x
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 92c532e4137a6ee7e8e71881d4745b34252fb0e4..87e93c0a930beb883b7f3ddbd05d3b9c7812b9a1 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -91,7 +91,10 @@
+ 
+       MTL4ComputePipelineDescriptor *desc = [[MTL4ComputePipelineDescriptor new] autorelease];
+       desc.computeFunctionDescriptor = (MTL4FunctionDescriptor *)function;
+-      desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
++      /* Zero leaves the descriptor's default, which lets Metal compile the
++       * kernel for the device maximum instead of a caller-chosen limit. */
++      if (max_total_threads_per_threadgroup != 0u)
++         desc.maxTotalThreadsPerThreadgroup = max_total_threads_per_threadgroup;
+ 
+       NSError *error;
+       id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:nil
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index f04574b19f162d29a290723989b6feb4207e0f99..6a5e3ea4f75f3cc99baec3b0866ade5d4e7fea43 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -3463,10 +3463,32 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+    return nir;
+ }
+ 
++/* KK_WORKAROUND_16
++ *
++ * The stages a graphics pipeline emulates in compute inline the whole
++ * application shader, and their threadgroup size is a driver constant rather
++ * than something the application asked for.  Metal miscompiles such a kernel
++ * when it is also promised a small threadgroup: values read past the first
++ * few threads of the dispatch come back as zeros.  Compile them without a
++ * thread limit instead; only the application's own compute shaders keep the
++ * size they declare.
++ */
++static uint32_t
++kk_compute_pipeline_thread_limit(const struct kk_device *device,
++                                 uint32_t local_size_threads,
++                                 bool emulated_stage)
++{
++   if (!emulated_stage ||
++       (device->disabled_workarounds & BITFIELD64_BIT(16)))
++      return local_size_threads;
++
++   return 0u;
++}
++
+ static VkResult
+ kk_compile_compute_pipeline(struct kk_device *device,
+                             const struct msl_compile_data *data,
+-                            uint32_t local_size_threads,
++                            uint32_t local_size_threads, bool emulated_stage,
+                             mtl_compute_pipeline_state **pipe)
+ {
+    mtl_library *library = mtl_new_library(
+@@ -3478,7 +3500,9 @@ kk_compile_compute_pipeline(struct kk_device *device,
+    mtl_function_descriptor *function =
+       mtl_new_library_function_descriptor(library, data->entrypoint_name);
+    mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
+-      device->mtl_compiler_handle, function, local_size_threads);
++      device->mtl_compiler_handle, function,
++      kk_compute_pipeline_thread_limit(device, local_size_threads,
++                                       emulated_stage));
+    mtl_release(function);
+    mtl_release(library);
+ 
+@@ -3871,7 +3895,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+             ? vs->info.vs.tess_local_thread_size
+             : 64u;
+       result = kk_compile_compute_pipeline(device, &vs->msl_data[vs_stage],
+-                                           local_thread_size,
++                                           local_thread_size, true,
+                                            &pipe->gfx.pre_render[i]);
+ 
+       if (result != VK_SUCCESS)
+@@ -3881,7 +3905,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+ 
+    if (vs->info.vs.transform_feedback_emulation) {
+       result = kk_compile_compute_pipeline(
+-         device, &vs->transform_feedback_pre_gs_msl, 1,
++         device, &vs->transform_feedback_pre_gs_msl, 1, true,
+          &pipe->gfx.transform_feedback_pre_gs);
+       if (result != VK_SUCCESS)
+          return VK_ERROR_INVALID_SHADER_NV;
+@@ -3889,7 +3913,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+ 
+    if (vs->info.vs.line_raster_materialize) {
+       result = kk_compile_compute_pipeline(
+-         device, &vs->line_raster_materialize_msl, 64,
++         device, &vs->line_raster_materialize_msl, 64, true,
+          &pipe->gfx.line_raster_materialize);
+       if (result != VK_SUCCESS)
+          return VK_ERROR_INVALID_SHADER_NV;
+@@ -3897,7 +3921,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+ 
+    if (vs->info.vs.line_raster_stipple || vs->info.vs.line_raster_procedural) {
+       result = kk_compile_compute_pipeline(
+-         device, &vs->line_stipple_prefix_msl, 1,
++         device, &vs->line_stipple_prefix_msl, 1, true,
+          &pipe->gfx.line_stipple_prefix);
+       if (result != VK_SUCCESS)
+          return VK_ERROR_INVALID_SHADER_NV;
+@@ -3905,21 +3929,22 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+ 
+    if (vs->info.vs.geometry_shader_emulation) {
+       result = kk_compile_compute_pipeline(device, &vs->geometry_main_msl, 64,
+-                                           &pipe->gfx.geometry_main);
++                                           true, &pipe->gfx.geometry_main);
+       if (result != VK_SUCCESS)
+          return VK_ERROR_INVALID_SHADER_NV;
+ 
+       if (vs->info.vs.geometry.count_words > 0 &&
+           !vs->info.vs.geometry.output_vertex_stride) {
+          result = kk_compile_compute_pipeline(
+-            device, &vs->geometry_count_msl, 64,
++            device, &vs->geometry_count_msl, 64, true,
+             &pipe->gfx.geometry_count);
+          if (result != VK_SUCCESS)
+             return VK_ERROR_INVALID_SHADER_NV;
+       }
+ 
+       result = kk_compile_compute_pipeline(device, &vs->geometry_pre_gs_msl,
+-                                           1, &pipe->gfx.geometry_pre_gs);
++                                           1, true,
++                                           &pipe->gfx.geometry_pre_gs);
+       if (result != VK_SUCCESS)
+          return VK_ERROR_INVALID_SHADER_NV;
+    }
+@@ -4677,7 +4702,8 @@ kk_compile_shaders_single(struct vk_device *device, uint32_t shader_count,
+                                     s->info.cs.local_size.z;
+       result =
+          kk_compile_compute_pipeline(dev, &s->msl_data[MESA_SHADER_COMPUTE],
+-                                     local_size_threads, &s->pipeline.cs);
++                                     local_size_threads, false,
++                                     &s->pipeline.cs);
+    } else {
+       uint32_t skipped_shaders = 0;
+       if (transform_feedback_pre_gs_shader != UINT32_MAX)
+@@ -5843,7 +5869,7 @@ kk_deserialize_shader_impl(struct vk_device *vk_dev, struct blob_reader *blob,
+                                     shader->info.cs.local_size.z;
+       result = kk_compile_compute_pipeline(
+          dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads,
+-         &shader->pipeline.cs);
++         false, &shader->pipeline.cs);
+    } else if (info.stage == MESA_SHADER_VERTEX) {
+       result = kk_compile_graphics_pipeline(dev, shader);
+    }
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 487077991e5da860c0450e1085f107089eb75f30..590acd10b627eebc788466c3e751702e2bc9c55f 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -396,6 +396,20 @@ if with_tests
+       env : ['MESA_SHADER_CACHE_DISABLE=true'],
+       timeout : 120,
+     )
++    test(
++      'kosmickrisp_tess_passthrough_geometry',
++      executable(
++        'test_kosmickrisp_tess_passthrough_geometry',
++        files('tests/test_tess_passthrough_geometry.cpp'),
++        include_directories : kk_test_include_directories,
++        dependencies : [idep_vulkan_runtime_headers],
++        link_with : libvulkan_kosmickrisp,
++        override_options : ['cpp_std=c++20'],
++      ),
++      suite : ['kosmickrisp'],
++      env : ['MESA_SHADER_CACHE_DISABLE=true'],
++      timeout : 180,
++    )
+     test(
+       'kosmickrisp_blend_pipeline_key',
+       executable(
+@@ -525,6 +539,20 @@ if with_tests
+       env : ['MESA_SHADER_CACHE_DISABLE=true'],
+       timeout : 120,
+     )
++    test(
++      'kosmickrisp_tes_sampler_dynamic_indexing',
++      executable(
++        'test_kosmickrisp_tes_sampler_dynamic_indexing',
++        files('tests/test_tes_sampler_dynamic_indexing.cpp'),
++        include_directories : kk_test_include_directories,
++        dependencies : [idep_vulkan_runtime_headers],
++        link_with : libvulkan_kosmickrisp,
++        override_options : ['cpp_std=c++20'],
++      ),
++      suite : ['kosmickrisp'],
++      env : ['MESA_SHADER_CACHE_DISABLE=true'],
++      timeout : 120,
++    )
+     test(
+       'kosmickrisp_pipeline_statistics_gpu',
+       executable(
+diff --git a/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese b/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese
+new file mode 100644
+index 0000000000000000000000000000000000000000..61854566af82d3b9941827f657804799f2d8bc0e
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: MIT
++#version 450
++layout(isolines, equal_spacing) in;
++
++layout(set = 0, binding = 0) uniform samplerCubeArray textures[8];
++
++/* The dEQP dynamically uniform variant reads every lookup index from the
++ * executor's input record, so the descriptor address is computed from a
++ * storage buffer load rather than from a constant. */
++struct Inputs {
++   vec4 coords;
++   ivec4 indices;
++};
++
++struct Outputs {
++   vec4 out0;
++   vec4 out1;
++   vec4 out2;
++   vec4 out3;
++};
++
++layout(set = 0, binding = 2, std430) buffer InBuffer { Inputs inputs[]; };
++layout(set = 0, binding = 3, std430) buffer OutBuffer { Outputs outputs[]; };
++
++void main()
++{
++   gl_Position = vec4(gl_TessCoord.x, 0.0, 0.0, 1.0);
++   uint invocationId = uint(gl_PrimitiveID) * 2u + (gl_TessCoord.x > 0.5 ? 1u : 0u);
++   vec4 coords = inputs[invocationId].coords;
++   ivec4 index = inputs[invocationId].indices;
++   vec4 value0 = texture(textures[index[0]], coords);
++   vec4 value1 = texture(textures[index[1]], coords);
++   vec4 value2 = texture(textures[index[2]], coords);
++   vec4 value3 = texture(textures[index[3]], coords);
++   outputs[invocationId].out0 = value0;
++   outputs[invocationId].out1 = value1;
++   outputs[invocationId].out2 = value2;
++   outputs[invocationId].out3 = value3;
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese.h b/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..201cf1bd495c03e69b880bf0b4cfee19491143be
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/dynamic.tese.h
+@@ -0,0 +1,137 @@
++{0x07230203,0x00010600,0x000d000b,0x00000076,
++0x00000000,0x00020011,0x00000003,0x00020011,
++0x0000002d,0x0006000b,0x00000001,0x4c534c47,
++0x6474732e,0x3035342e,0x00000000,0x0003000e,
++0x00000000,0x00000001,0x000b000f,0x00000002,
++0x00000004,0x6e69616d,0x00000000,0x0000000d,
++0x00000012,0x0000001f,0x00000032,0x00000044,
++0x00000067,0x00030010,0x00000004,0x00000019,
++0x00030010,0x00000004,0x00000001,0x00030010,
++0x00000004,0x00000005,0x00030047,0x0000000b,
++0x00000002,0x00050048,0x0000000b,0x00000000,
++0x0000000b,0x00000000,0x00050048,0x0000000b,
++0x00000001,0x0000000b,0x00000001,0x00050048,
++0x0000000b,0x00000002,0x0000000b,0x00000003,
++0x00050048,0x0000000b,0x00000003,0x0000000b,
++0x00000004,0x00040047,0x00000012,0x0000000b,
++0x0000000d,0x00040047,0x0000001f,0x0000000b,
++0x00000007,0x00050048,0x0000002e,0x00000000,
++0x00000023,0x00000000,0x00050048,0x0000002e,
++0x00000001,0x00000023,0x00000010,0x00040047,
++0x0000002f,0x00000006,0x00000020,0x00030047,
++0x00000030,0x00000002,0x00050048,0x00000030,
++0x00000000,0x00000023,0x00000000,0x00040047,
++0x00000032,0x00000021,0x00000002,0x00040047,
++0x00000032,0x00000022,0x00000000,0x00040047,
++0x00000044,0x00000021,0x00000000,0x00040047,
++0x00000044,0x00000022,0x00000000,0x00050048,
++0x00000063,0x00000000,0x00000023,0x00000000,
++0x00050048,0x00000063,0x00000001,0x00000023,
++0x00000010,0x00050048,0x00000063,0x00000002,
++0x00000023,0x00000020,0x00050048,0x00000063,
++0x00000003,0x00000023,0x00000030,0x00040047,
++0x00000064,0x00000006,0x00000040,0x00030047,
++0x00000065,0x00000002,0x00050048,0x00000065,
++0x00000000,0x00000023,0x00000000,0x00040047,
++0x00000067,0x00000021,0x00000003,0x00040047,
++0x00000067,0x00000022,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00030016,0x00000006,0x00000020,0x00040017,
++0x00000007,0x00000006,0x00000004,0x00040015,
++0x00000008,0x00000020,0x00000000,0x0004002b,
++0x00000008,0x00000009,0x00000001,0x0004001c,
++0x0000000a,0x00000006,0x00000009,0x0006001e,
++0x0000000b,0x00000007,0x00000006,0x0000000a,
++0x0000000a,0x00040020,0x0000000c,0x00000003,
++0x0000000b,0x0004003b,0x0000000c,0x0000000d,
++0x00000003,0x00040015,0x0000000e,0x00000020,
++0x00000001,0x0004002b,0x0000000e,0x0000000f,
++0x00000000,0x00040017,0x00000010,0x00000006,
++0x00000003,0x00040020,0x00000011,0x00000001,
++0x00000010,0x0004003b,0x00000011,0x00000012,
++0x00000001,0x0004002b,0x00000008,0x00000013,
++0x00000000,0x00040020,0x00000014,0x00000001,
++0x00000006,0x0004002b,0x00000006,0x00000017,
++0x00000000,0x0004002b,0x00000006,0x00000018,
++0x3f800000,0x00040020,0x0000001a,0x00000003,
++0x00000007,0x00040020,0x0000001e,0x00000001,
++0x0000000e,0x0004003b,0x0000001e,0x0000001f,
++0x00000001,0x0004002b,0x00000008,0x00000022,
++0x00000002,0x0004002b,0x00000006,0x00000026,
++0x3f000000,0x00020014,0x00000027,0x00040017,
++0x0000002d,0x0000000e,0x00000004,0x0004001e,
++0x0000002e,0x00000007,0x0000002d,0x0003001d,
++0x0000002f,0x0000002e,0x0003001e,0x00000030,
++0x0000002f,0x00040020,0x00000031,0x0000000c,
++0x00000030,0x0004003b,0x00000031,0x00000032,
++0x0000000c,0x00040020,0x00000034,0x0000000c,
++0x00000007,0x0004002b,0x0000000e,0x0000003a,
++0x00000001,0x00040020,0x0000003b,0x0000000c,
++0x0000002d,0x00090019,0x0000003f,0x00000006,
++0x00000003,0x00000000,0x00000001,0x00000000,
++0x00000001,0x00000000,0x0003001b,0x00000040,
++0x0000003f,0x0004002b,0x00000008,0x00000041,
++0x00000008,0x0004001c,0x00000042,0x00000040,
++0x00000041,0x00040020,0x00000043,0x00000000,
++0x00000042,0x0004003b,0x00000043,0x00000044,
++0x00000000,0x00040020,0x00000048,0x00000000,
++0x00000040,0x0006001e,0x00000063,0x00000007,
++0x00000007,0x00000007,0x00000007,0x0003001d,
++0x00000064,0x00000063,0x0003001e,0x00000065,
++0x00000064,0x00040020,0x00000066,0x0000000c,
++0x00000065,0x0004003b,0x00000066,0x00000067,
++0x0000000c,0x0004002b,0x0000000e,0x0000006f,
++0x00000002,0x0004002b,0x0000000e,0x00000073,
++0x00000003,0x00050036,0x00000002,0x00000004,
++0x00000000,0x00000003,0x000200f8,0x00000005,
++0x00050041,0x00000014,0x00000015,0x00000012,
++0x00000013,0x0004003d,0x00000006,0x00000016,
++0x00000015,0x00070050,0x00000007,0x00000019,
++0x00000016,0x00000017,0x00000017,0x00000018,
++0x00050041,0x0000001a,0x0000001b,0x0000000d,
++0x0000000f,0x0003003e,0x0000001b,0x00000019,
++0x0004003d,0x0000000e,0x00000020,0x0000001f,
++0x0004007c,0x00000008,0x00000021,0x00000020,
++0x00050084,0x00000008,0x00000023,0x00000021,
++0x00000022,0x000500ba,0x00000027,0x00000028,
++0x00000016,0x00000026,0x000600a9,0x00000008,
++0x00000029,0x00000028,0x00000009,0x00000013,
++0x00050080,0x00000008,0x0000002a,0x00000023,
++0x00000029,0x00070041,0x00000034,0x00000035,
++0x00000032,0x0000000f,0x0000002a,0x0000000f,
++0x0004003d,0x00000007,0x00000036,0x00000035,
++0x00070041,0x0000003b,0x0000003c,0x00000032,
++0x0000000f,0x0000002a,0x0000003a,0x0004003d,
++0x0000002d,0x0000003d,0x0000003c,0x00050051,
++0x0000000e,0x00000047,0x0000003d,0x00000000,
++0x00050041,0x00000048,0x00000049,0x00000044,
++0x00000047,0x0004003d,0x00000040,0x0000004a,
++0x00000049,0x00070058,0x00000007,0x0000004c,
++0x0000004a,0x00000036,0x00000002,0x00000017,
++0x00050051,0x0000000e,0x0000004f,0x0000003d,
++0x00000001,0x00050041,0x00000048,0x00000050,
++0x00000044,0x0000004f,0x0004003d,0x00000040,
++0x00000051,0x00000050,0x00070058,0x00000007,
++0x00000053,0x00000051,0x00000036,0x00000002,
++0x00000017,0x00050051,0x0000000e,0x00000056,
++0x0000003d,0x00000002,0x00050041,0x00000048,
++0x00000057,0x00000044,0x00000056,0x0004003d,
++0x00000040,0x00000058,0x00000057,0x00070058,
++0x00000007,0x0000005a,0x00000058,0x00000036,
++0x00000002,0x00000017,0x00050051,0x0000000e,
++0x0000005e,0x0000003d,0x00000003,0x00050041,
++0x00000048,0x0000005f,0x00000044,0x0000005e,
++0x0004003d,0x00000040,0x00000060,0x0000005f,
++0x00070058,0x00000007,0x00000062,0x00000060,
++0x00000036,0x00000002,0x00000017,0x00070041,
++0x00000034,0x0000006a,0x00000067,0x0000000f,
++0x0000002a,0x0000000f,0x0003003e,0x0000006a,
++0x0000004c,0x00070041,0x00000034,0x0000006d,
++0x00000067,0x0000000f,0x0000002a,0x0000003a,
++0x0003003e,0x0000006d,0x00000053,0x00070041,
++0x00000034,0x00000071,0x00000067,0x0000000f,
++0x0000002a,0x0000006f,0x0003003e,0x00000071,
++0x0000005a,0x00070041,0x00000034,0x00000075,
++0x00000067,0x0000000f,0x0000002a,0x00000073,
++0x0003003e,0x00000075,0x00000062,0x000100fd,
++0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/generate.sh b/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/generate.sh
+index 0795ee9b8d9e4bac39c757f17ce6ead33230f6ab..1c416f9501c8b4519cb2b72c43c5e310d4136399 100755
+--- a/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/generate.sh
++++ b/src/kosmickrisp/vulkan/tests/tes_sampler_shaders/generate.sh
+@@ -2,6 +2,6 @@
+ # SPDX-License-Identifier: MIT
+ set -eu
+ cd -- "$(dirname -- "$0")"
+-for shader in sampler.vert sampler.tesc sampler.tese sampler.frag; do
++for shader in sampler.vert sampler.tesc sampler.tese sampler.frag dynamic.tese; do
+    glslc -O --target-env=vulkan1.3 -mfmt=c "$shader" -o "$shader.h"
+ done
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/generate.sh b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/generate.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..fcde9ff7b2ce2f2074f329f3ac11d286ba08b0b6
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/generate.sh
+@@ -0,0 +1,8 @@
++#!/bin/sh
++# SPDX-License-Identifier: MIT
++set -eu
++cd -- "$(dirname -- "$0")"
++for shader in passthrough.vert passthrough.tesc tris.tese quads.tese \
++              isolines.tese triangles.geom lines.geom passthrough.frag; do
++   glslc -O --target-env=vulkan1.3 -mfmt=c "$shader" -o "$shader.h"
++done
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese
+new file mode 100644
+index 0000000000000000000000000000000000000000..42c39ed415de939574b42c410651c197058877ae
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese
+@@ -0,0 +1,29 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(isolines) in;
++
++in gl_PerVertex {
++   vec4 gl_Position;
++} gl_in[gl_MaxPatchVertices];
++
++out gl_PerVertex {
++   vec4 gl_Position;
++};
++
++layout(location = 0) in vec4 v_patch_color[];
++layout(location = 0) out vec4 v_evaluated_color;
++
++void main(void)
++{
++   vec2 normalizedCoord = (gl_TessCoord.xy * 2.0 - vec2(1.0));
++   vec2 normalizedWeights =
++      normalizedCoord * (vec2(1.0) - 0.3 * cos(normalizedCoord.yx * 1.57));
++   vec2 weights = normalizedWeights * 0.5 + vec2(0.5);
++   vec2 cweights = gl_TessCoord.xy;
++   gl_Position = mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, weights.y),
++                     mix(gl_in[2].gl_Position, gl_in[3].gl_Position, weights.y),
++                     weights.x);
++   v_evaluated_color =
++      mix(mix(v_patch_color[0], v_patch_color[1], cweights.y),
++          mix(v_patch_color[2], v_patch_color[3], cweights.y), cweights.x);
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a4d29138d67bfdb9c87c019a6d35d9a18f3eec7
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/isolines.tese.h
+@@ -0,0 +1,114 @@
++{0x07230203,0x00010600,0x000d000b,0x00000069,
++0x00000000,0x00020011,0x00000003,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x000a000f,0x00000002,0x00000004,0x6e69616d,
++0x00000000,0x0000000c,0x0000002b,0x00000033,
++0x00000051,0x00000054,0x00030010,0x00000004,
++0x00000019,0x00030010,0x00000004,0x00000001,
++0x00030010,0x00000004,0x00000005,0x00040047,
++0x0000000c,0x0000000b,0x0000000d,0x00030047,
++0x00000029,0x00000002,0x00050048,0x00000029,
++0x00000000,0x0000000b,0x00000000,0x00030047,
++0x0000002e,0x00000002,0x00050048,0x0000002e,
++0x00000000,0x0000000b,0x00000000,0x00040047,
++0x00000051,0x0000001e,0x00000000,0x00040047,
++0x00000054,0x0000001e,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00030016,0x00000006,0x00000020,0x00040017,
++0x00000007,0x00000006,0x00000002,0x00040017,
++0x0000000a,0x00000006,0x00000003,0x00040020,
++0x0000000b,0x00000001,0x0000000a,0x0004003b,
++0x0000000b,0x0000000c,0x00000001,0x0004002b,
++0x00000006,0x0000000f,0x40000000,0x0004002b,
++0x00000006,0x00000011,0x3f800000,0x0005002c,
++0x00000007,0x00000012,0x00000011,0x00000011,
++0x0004002b,0x00000006,0x00000016,0x3e99999a,
++0x0004002b,0x00000006,0x00000019,0x3fc8f5c3,
++0x0004002b,0x00000006,0x00000021,0x3f000000,
++0x0005002c,0x00000007,0x00000023,0x00000021,
++0x00000021,0x00040017,0x00000028,0x00000006,
++0x00000004,0x0003001e,0x00000029,0x00000028,
++0x00040020,0x0000002a,0x00000003,0x00000029,
++0x0004003b,0x0000002a,0x0000002b,0x00000003,
++0x00040015,0x0000002c,0x00000020,0x00000001,
++0x0004002b,0x0000002c,0x0000002d,0x00000000,
++0x0003001e,0x0000002e,0x00000028,0x00040015,
++0x0000002f,0x00000020,0x00000000,0x0004002b,
++0x0000002f,0x00000030,0x00000020,0x0004001c,
++0x00000031,0x0000002e,0x00000030,0x00040020,
++0x00000032,0x00000001,0x00000031,0x0004003b,
++0x00000032,0x00000033,0x00000001,0x00040020,
++0x00000034,0x00000001,0x00000028,0x0004002b,
++0x0000002c,0x00000037,0x00000001,0x0004002b,
++0x0000002c,0x00000040,0x00000002,0x0004002b,
++0x0000002c,0x00000043,0x00000003,0x00040020,
++0x0000004f,0x00000003,0x00000028,0x0004003b,
++0x0000004f,0x00000051,0x00000003,0x0004001c,
++0x00000052,0x00000028,0x00000030,0x00040020,
++0x00000053,0x00000001,0x00000052,0x0004003b,
++0x00000053,0x00000054,0x00000001,0x00050036,
++0x00000002,0x00000004,0x00000000,0x00000003,
++0x000200f8,0x00000005,0x0004003d,0x0000000a,
++0x0000000d,0x0000000c,0x0007004f,0x00000007,
++0x0000000e,0x0000000d,0x0000000d,0x00000000,
++0x00000001,0x0005008e,0x00000007,0x00000010,
++0x0000000e,0x0000000f,0x00050083,0x00000007,
++0x00000013,0x00000010,0x00000012,0x0007004f,
++0x00000007,0x00000018,0x00000013,0x00000013,
++0x00000001,0x00000000,0x0005008e,0x00000007,
++0x0000001a,0x00000018,0x00000019,0x0006000c,
++0x00000007,0x0000001b,0x00000001,0x0000000e,
++0x0000001a,0x0005008e,0x00000007,0x0000001c,
++0x0000001b,0x00000016,0x00050083,0x00000007,
++0x0000001d,0x00000012,0x0000001c,0x00050085,
++0x00000007,0x0000001e,0x00000013,0x0000001d,
++0x0005008e,0x00000007,0x00000022,0x0000001e,
++0x00000021,0x00050081,0x00000007,0x00000024,
++0x00000022,0x00000023,0x00060041,0x00000034,
++0x00000035,0x00000033,0x0000002d,0x0000002d,
++0x0004003d,0x00000028,0x00000036,0x00000035,
++0x00060041,0x00000034,0x00000038,0x00000033,
++0x00000037,0x0000002d,0x0004003d,0x00000028,
++0x00000039,0x00000038,0x00050051,0x00000006,
++0x0000003d,0x00000024,0x00000001,0x00070050,
++0x00000028,0x0000003e,0x0000003d,0x0000003d,
++0x0000003d,0x0000003d,0x0008000c,0x00000028,
++0x0000003f,0x00000001,0x0000002e,0x00000036,
++0x00000039,0x0000003e,0x00060041,0x00000034,
++0x00000041,0x00000033,0x00000040,0x0000002d,
++0x0004003d,0x00000028,0x00000042,0x00000041,
++0x00060041,0x00000034,0x00000044,0x00000033,
++0x00000043,0x0000002d,0x0004003d,0x00000028,
++0x00000045,0x00000044,0x0008000c,0x00000028,
++0x00000049,0x00000001,0x0000002e,0x00000042,
++0x00000045,0x0000003e,0x00050051,0x00000006,
++0x0000004c,0x00000024,0x00000000,0x00070050,
++0x00000028,0x0000004d,0x0000004c,0x0000004c,
++0x0000004c,0x0000004c,0x0008000c,0x00000028,
++0x0000004e,0x00000001,0x0000002e,0x0000003f,
++0x00000049,0x0000004d,0x00050041,0x0000004f,
++0x00000050,0x0000002b,0x0000002d,0x0003003e,
++0x00000050,0x0000004e,0x00050041,0x00000034,
++0x00000055,0x00000054,0x0000002d,0x0004003d,
++0x00000028,0x00000056,0x00000055,0x00050041,
++0x00000034,0x00000057,0x00000054,0x00000037,
++0x0004003d,0x00000028,0x00000058,0x00000057,
++0x00050051,0x00000006,0x0000005a,0x0000000d,
++0x00000001,0x00070050,0x00000028,0x0000005b,
++0x0000005a,0x0000005a,0x0000005a,0x0000005a,
++0x0008000c,0x00000028,0x0000005c,0x00000001,
++0x0000002e,0x00000056,0x00000058,0x0000005b,
++0x00050041,0x00000034,0x0000005d,0x00000054,
++0x00000040,0x0004003d,0x00000028,0x0000005e,
++0x0000005d,0x00050041,0x00000034,0x0000005f,
++0x00000054,0x00000043,0x0004003d,0x00000028,
++0x00000060,0x0000005f,0x0008000c,0x00000028,
++0x00000064,0x00000001,0x0000002e,0x0000005e,
++0x00000060,0x0000005b,0x00050051,0x00000006,
++0x00000066,0x0000000d,0x00000000,0x00070050,
++0x00000028,0x00000067,0x00000066,0x00000066,
++0x00000066,0x00000066,0x0008000c,0x00000028,
++0x00000068,0x00000001,0x0000002e,0x0000005c,
++0x00000064,0x00000067,0x0003003e,0x00000051,
++0x00000068,0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom
+new file mode 100644
+index 0000000000000000000000000000000000000000..a54308538b759b1c6bf7cb1c17111c80242f122d
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom
+@@ -0,0 +1,24 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(lines) in;
++layout(line_strip, max_vertices = 2) out;
++
++in gl_PerVertex {
++   vec4 gl_Position;
++} gl_in[];
++
++out gl_PerVertex {
++   vec4 gl_Position;
++};
++
++layout(location = 0) in vec4 v_evaluated_color[];
++layout(location = 0) out vec4 v_fragment_color;
++
++void main(void)
++{
++   for (int ndx = 0; ndx < gl_in.length(); ++ndx) {
++      gl_Position = gl_in[ndx].gl_Position;
++      v_fragment_color = v_evaluated_color[ndx];
++      EmitVertex();
++   }
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..473070cfbdcfc51b8436539f9679c8785b92d156
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/lines.geom.h
+@@ -0,0 +1,57 @@
++{0x07230203,0x00010600,0x000d000b,0x0000002f,
++0x00000000,0x00020011,0x00000002,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x0009000f,0x00000003,0x00000004,0x6e69616d,
++0x00000000,0x00000017,0x0000001d,0x00000024,
++0x00000027,0x00030010,0x00000004,0x00000014,
++0x00040010,0x00000004,0x00000000,0x00000001,
++0x00030010,0x00000004,0x0000001c,0x00040010,
++0x00000004,0x0000001a,0x00000002,0x00030047,
++0x00000015,0x00000002,0x00050048,0x00000015,
++0x00000000,0x0000000b,0x00000000,0x00030047,
++0x00000018,0x00000002,0x00050048,0x00000018,
++0x00000000,0x0000000b,0x00000000,0x00040047,
++0x00000024,0x0000001e,0x00000000,0x00040047,
++0x00000027,0x0000001e,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00040015,0x00000006,0x00000020,0x00000001,
++0x0004002b,0x00000006,0x00000009,0x00000000,
++0x0004002b,0x00000006,0x00000010,0x00000002,
++0x00020014,0x00000011,0x00030016,0x00000013,
++0x00000020,0x00040017,0x00000014,0x00000013,
++0x00000004,0x0003001e,0x00000015,0x00000014,
++0x00040020,0x00000016,0x00000003,0x00000015,
++0x0004003b,0x00000016,0x00000017,0x00000003,
++0x0003001e,0x00000018,0x00000014,0x00040015,
++0x00000019,0x00000020,0x00000000,0x0004002b,
++0x00000019,0x0000001a,0x00000002,0x0004001c,
++0x0000001b,0x00000018,0x0000001a,0x00040020,
++0x0000001c,0x00000001,0x0000001b,0x0004003b,
++0x0000001c,0x0000001d,0x00000001,0x00040020,
++0x0000001f,0x00000001,0x00000014,0x00040020,
++0x00000022,0x00000003,0x00000014,0x0004003b,
++0x00000022,0x00000024,0x00000003,0x0004001c,
++0x00000025,0x00000014,0x0000001a,0x00040020,
++0x00000026,0x00000001,0x00000025,0x0004003b,
++0x00000026,0x00000027,0x00000001,0x0004002b,
++0x00000006,0x0000002c,0x00000001,0x00050036,
++0x00000002,0x00000004,0x00000000,0x00000003,
++0x000200f8,0x00000005,0x000200f9,0x0000000a,
++0x000200f8,0x0000000a,0x000700f5,0x00000006,
++0x0000002e,0x00000009,0x00000005,0x0000002d,
++0x0000000b,0x000500b1,0x00000011,0x00000012,
++0x0000002e,0x00000010,0x000400f6,0x0000000c,
++0x0000000b,0x00000000,0x000400fa,0x00000012,
++0x0000000b,0x0000000c,0x000200f8,0x0000000b,
++0x00060041,0x0000001f,0x00000020,0x0000001d,
++0x0000002e,0x00000009,0x0004003d,0x00000014,
++0x00000021,0x00000020,0x00050041,0x00000022,
++0x00000023,0x00000017,0x00000009,0x0003003e,
++0x00000023,0x00000021,0x00050041,0x0000001f,
++0x00000029,0x00000027,0x0000002e,0x0004003d,
++0x00000014,0x0000002a,0x00000029,0x0003003e,
++0x00000024,0x0000002a,0x000100da,0x00050080,
++0x00000006,0x0000002d,0x0000002e,0x0000002c,
++0x000200f9,0x0000000a,0x000200f8,0x0000000c,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..2679d9d88c8daa99ac2d9c447059b0e56e39d8d5
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag
+@@ -0,0 +1,9 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(location = 0) in vec4 v_fragment_color;
++layout(location = 0) out vec4 fragColor;
++
++void main(void)
++{
++   fragColor = v_fragment_color;
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..50544d69c37b4e3889a931f38533262b813a6160
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.frag.h
+@@ -0,0 +1,20 @@
++{0x07230203,0x00010600,0x000d000b,0x0000000d,
++0x00000000,0x00020011,0x00000001,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x0007000f,0x00000004,0x00000004,0x6e69616d,
++0x00000000,0x00000009,0x0000000b,0x00030010,
++0x00000004,0x00000007,0x00040047,0x00000009,
++0x0000001e,0x00000000,0x00040047,0x0000000b,
++0x0000001e,0x00000000,0x00020013,0x00000002,
++0x00030021,0x00000003,0x00000002,0x00030016,
++0x00000006,0x00000020,0x00040017,0x00000007,
++0x00000006,0x00000004,0x00040020,0x00000008,
++0x00000003,0x00000007,0x0004003b,0x00000008,
++0x00000009,0x00000003,0x00040020,0x0000000a,
++0x00000001,0x00000007,0x0004003b,0x0000000a,
++0x0000000b,0x00000001,0x00050036,0x00000002,
++0x00000004,0x00000000,0x00000003,0x000200f8,
++0x00000005,0x0004003d,0x00000007,0x0000000c,
++0x0000000b,0x0003003e,0x00000009,0x0000000c,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e1f2d78cc29e56a49692f4fa932e5d95eecb455
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc
+@@ -0,0 +1,30 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(vertices = 4) out;
++
++layout(constant_id = 0) const float u_tess_level = 14.0;
++layout(constant_id = 1) const float u_outer0 = 0.0;
++
++in gl_PerVertex {
++   vec4 gl_Position;
++} gl_in[gl_MaxPatchVertices];
++
++out gl_PerVertex {
++   vec4 gl_Position;
++} gl_out[];
++
++layout(location = 0) in vec4 v_vertex_color[];
++layout(location = 0) out vec4 v_patch_color[];
++
++void main(void)
++{
++   gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
++   v_patch_color[gl_InvocationID] = v_vertex_color[gl_InvocationID];
++
++   gl_TessLevelOuter[0] = u_outer0 > 0.0 ? u_outer0 : u_tess_level;
++   gl_TessLevelOuter[1] = u_tess_level;
++   gl_TessLevelOuter[2] = u_tess_level;
++   gl_TessLevelOuter[3] = u_tess_level;
++   gl_TessLevelInner[0] = u_tess_level;
++   gl_TessLevelInner[1] = u_tess_level;
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f04c9e001e4d8caf8c1e4b991c68b56b90808aa
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.tesc.h
+@@ -0,0 +1,88 @@
++{0x07230203,0x00010600,0x000d000b,0x00000040,
++0x00000000,0x00020011,0x00000003,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x000c000f,0x00000001,0x00000004,0x6e69616d,
++0x00000000,0x0000000d,0x00000010,0x00000017,
++0x00000020,0x00000024,0x0000002b,0x0000003d,
++0x00040010,0x00000004,0x0000001a,0x00000004,
++0x00030047,0x00000008,0x00000002,0x00050048,
++0x00000008,0x00000000,0x0000000b,0x00000000,
++0x00040047,0x00000010,0x0000000b,0x00000008,
++0x00030047,0x00000013,0x00000002,0x00050048,
++0x00000013,0x00000000,0x0000000b,0x00000000,
++0x00040047,0x00000020,0x0000001e,0x00000000,
++0x00040047,0x00000024,0x0000001e,0x00000000,
++0x00040047,0x0000002b,0x0000000b,0x0000000b,
++0x00030047,0x0000002b,0x0000000f,0x00040047,
++0x0000002c,0x00000001,0x00000001,0x00040047,
++0x00000030,0x00000001,0x00000000,0x00040047,
++0x0000003d,0x0000000b,0x0000000c,0x00030047,
++0x0000003d,0x0000000f,0x00020013,0x00000002,
++0x00030021,0x00000003,0x00000002,0x00030016,
++0x00000006,0x00000020,0x00040017,0x00000007,
++0x00000006,0x00000004,0x0003001e,0x00000008,
++0x00000007,0x00040015,0x00000009,0x00000020,
++0x00000000,0x0004002b,0x00000009,0x0000000a,
++0x00000004,0x0004001c,0x0000000b,0x00000008,
++0x0000000a,0x00040020,0x0000000c,0x00000003,
++0x0000000b,0x0004003b,0x0000000c,0x0000000d,
++0x00000003,0x00040015,0x0000000e,0x00000020,
++0x00000001,0x00040020,0x0000000f,0x00000001,
++0x0000000e,0x0004003b,0x0000000f,0x00000010,
++0x00000001,0x0004002b,0x0000000e,0x00000012,
++0x00000000,0x0003001e,0x00000013,0x00000007,
++0x0004002b,0x00000009,0x00000014,0x00000020,
++0x0004001c,0x00000015,0x00000013,0x00000014,
++0x00040020,0x00000016,0x00000001,0x00000015,
++0x0004003b,0x00000016,0x00000017,0x00000001,
++0x00040020,0x00000019,0x00000001,0x00000007,
++0x00040020,0x0000001c,0x00000003,0x00000007,
++0x0004001c,0x0000001e,0x00000007,0x0000000a,
++0x00040020,0x0000001f,0x00000003,0x0000001e,
++0x0004003b,0x0000001f,0x00000020,0x00000003,
++0x0004001c,0x00000022,0x00000007,0x00000014,
++0x00040020,0x00000023,0x00000001,0x00000022,
++0x0004003b,0x00000023,0x00000024,0x00000001,
++0x0004001c,0x00000029,0x00000006,0x0000000a,
++0x00040020,0x0000002a,0x00000003,0x00000029,
++0x0004003b,0x0000002a,0x0000002b,0x00000003,
++0x00040032,0x00000006,0x0000002c,0x00000000,
++0x0004002b,0x00000006,0x0000002d,0x00000000,
++0x00020014,0x0000002e,0x00040032,0x00000006,
++0x00000030,0x41600000,0x00040020,0x00000032,
++0x00000003,0x00000006,0x0004002b,0x0000000e,
++0x00000034,0x00000001,0x0004002b,0x0000000e,
++0x00000036,0x00000002,0x0004002b,0x0000000e,
++0x00000038,0x00000003,0x0004002b,0x00000009,
++0x0000003a,0x00000002,0x0004001c,0x0000003b,
++0x00000006,0x0000003a,0x00040020,0x0000003c,
++0x00000003,0x0000003b,0x0004003b,0x0000003c,
++0x0000003d,0x00000003,0x00050036,0x00000002,
++0x00000004,0x00000000,0x00000003,0x000200f8,
++0x00000005,0x0004003d,0x0000000e,0x00000011,
++0x00000010,0x00060041,0x00000019,0x0000001a,
++0x00000017,0x00000011,0x00000012,0x0004003d,
++0x00000007,0x0000001b,0x0000001a,0x00060041,
++0x0000001c,0x0000001d,0x0000000d,0x00000011,
++0x00000012,0x0003003e,0x0000001d,0x0000001b,
++0x00050041,0x00000019,0x00000026,0x00000024,
++0x00000011,0x0004003d,0x00000007,0x00000027,
++0x00000026,0x00050041,0x0000001c,0x00000028,
++0x00000020,0x00000011,0x0003003e,0x00000028,
++0x00000027,0x000500ba,0x0000002e,0x0000002f,
++0x0000002c,0x0000002d,0x000600a9,0x00000006,
++0x00000031,0x0000002f,0x0000002c,0x00000030,
++0x00050041,0x00000032,0x00000033,0x0000002b,
++0x00000012,0x0003003e,0x00000033,0x00000031,
++0x00050041,0x00000032,0x00000035,0x0000002b,
++0x00000034,0x0003003e,0x00000035,0x00000030,
++0x00050041,0x00000032,0x00000037,0x0000002b,
++0x00000036,0x0003003e,0x00000037,0x00000030,
++0x00050041,0x00000032,0x00000039,0x0000002b,
++0x00000038,0x0003003e,0x00000039,0x00000030,
++0x00050041,0x00000032,0x0000003e,0x0000003d,
++0x00000012,0x0003003e,0x0000003e,0x00000030,
++0x00050041,0x00000032,0x0000003f,0x0000003d,
++0x00000034,0x0003003e,0x0000003f,0x00000030,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert
+new file mode 100644
+index 0000000000000000000000000000000000000000..22156162ac49d5643513802b6f00036d4f887654
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert
+@@ -0,0 +1,11 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(location = 0) in vec4 a_position;
++layout(location = 0) out vec4 v_vertex_color;
++
++void main(void)
++{
++   gl_Position = a_position;
++   v_vertex_color =
++      vec4(a_position.x * 0.5 + 0.5, a_position.y * 0.5 + 0.5, 1.0, 0.4);
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..682deb8ae5f946fa7dd6409e698d4981be9a2f45
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/passthrough.vert.h
+@@ -0,0 +1,52 @@
++{0x07230203,0x00010600,0x000d000b,0x00000024,
++0x00000000,0x00020011,0x00000001,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x0008000f,0x00000000,0x00000004,0x6e69616d,
++0x00000000,0x0000000d,0x00000011,0x00000015,
++0x00030047,0x0000000b,0x00000002,0x00050048,
++0x0000000b,0x00000000,0x0000000b,0x00000000,
++0x00050048,0x0000000b,0x00000001,0x0000000b,
++0x00000001,0x00050048,0x0000000b,0x00000002,
++0x0000000b,0x00000003,0x00050048,0x0000000b,
++0x00000003,0x0000000b,0x00000004,0x00040047,
++0x00000011,0x0000001e,0x00000000,0x00040047,
++0x00000015,0x0000001e,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00030016,0x00000006,0x00000020,0x00040017,
++0x00000007,0x00000006,0x00000004,0x00040015,
++0x00000008,0x00000020,0x00000000,0x0004002b,
++0x00000008,0x00000009,0x00000001,0x0004001c,
++0x0000000a,0x00000006,0x00000009,0x0006001e,
++0x0000000b,0x00000007,0x00000006,0x0000000a,
++0x0000000a,0x00040020,0x0000000c,0x00000003,
++0x0000000b,0x0004003b,0x0000000c,0x0000000d,
++0x00000003,0x00040015,0x0000000e,0x00000020,
++0x00000001,0x0004002b,0x0000000e,0x0000000f,
++0x00000000,0x00040020,0x00000010,0x00000001,
++0x00000007,0x0004003b,0x00000010,0x00000011,
++0x00000001,0x00040020,0x00000013,0x00000003,
++0x00000007,0x0004003b,0x00000013,0x00000015,
++0x00000003,0x0004002b,0x00000008,0x00000016,
++0x00000000,0x00040020,0x00000017,0x00000001,
++0x00000006,0x0004002b,0x00000006,0x0000001a,
++0x3f000000,0x0004002b,0x00000006,0x00000021,
++0x3f800000,0x0004002b,0x00000006,0x00000022,
++0x3ecccccd,0x00050036,0x00000002,0x00000004,
++0x00000000,0x00000003,0x000200f8,0x00000005,
++0x0004003d,0x00000007,0x00000012,0x00000011,
++0x00050041,0x00000013,0x00000014,0x0000000d,
++0x0000000f,0x0003003e,0x00000014,0x00000012,
++0x00050041,0x00000017,0x00000018,0x00000011,
++0x00000016,0x0004003d,0x00000006,0x00000019,
++0x00000018,0x00050085,0x00000006,0x0000001b,
++0x00000019,0x0000001a,0x00050081,0x00000006,
++0x0000001c,0x0000001b,0x0000001a,0x00050041,
++0x00000017,0x0000001d,0x00000011,0x00000009,
++0x0004003d,0x00000006,0x0000001e,0x0000001d,
++0x00050085,0x00000006,0x0000001f,0x0000001e,
++0x0000001a,0x00050081,0x00000006,0x00000020,
++0x0000001f,0x0000001a,0x00070050,0x00000007,
++0x00000023,0x0000001c,0x00000020,0x00000021,
++0x00000022,0x0003003e,0x00000015,0x00000023,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese
+new file mode 100644
+index 0000000000000000000000000000000000000000..0de8cf78297c6d7eebc63d400e3cad4329f4710b
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese
+@@ -0,0 +1,29 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(quads) in;
++
++in gl_PerVertex {
++   vec4 gl_Position;
++} gl_in[gl_MaxPatchVertices];
++
++out gl_PerVertex {
++   vec4 gl_Position;
++};
++
++layout(location = 0) in vec4 v_patch_color[];
++layout(location = 0) out vec4 v_evaluated_color;
++
++void main(void)
++{
++   vec2 normalizedCoord = (gl_TessCoord.xy * 2.0 - vec2(1.0));
++   vec2 normalizedWeights =
++      normalizedCoord * (vec2(1.0) - 0.3 * cos(normalizedCoord.yx * 1.57));
++   vec2 weights = normalizedWeights * 0.5 + vec2(0.5);
++   vec2 cweights = gl_TessCoord.xy;
++   gl_Position = mix(mix(gl_in[0].gl_Position, gl_in[1].gl_Position, weights.y),
++                     mix(gl_in[2].gl_Position, gl_in[3].gl_Position, weights.y),
++                     weights.x);
++   v_evaluated_color =
++      mix(mix(v_patch_color[0], v_patch_color[1], cweights.y),
++          mix(v_patch_color[2], v_patch_color[3], cweights.y), cweights.x);
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..832be9e11153096e40385266402664d0bdfe34cb
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/quads.tese.h
+@@ -0,0 +1,114 @@
++{0x07230203,0x00010600,0x000d000b,0x00000069,
++0x00000000,0x00020011,0x00000003,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x000a000f,0x00000002,0x00000004,0x6e69616d,
++0x00000000,0x0000000c,0x0000002b,0x00000033,
++0x00000051,0x00000054,0x00030010,0x00000004,
++0x00000018,0x00030010,0x00000004,0x00000001,
++0x00030010,0x00000004,0x00000005,0x00040047,
++0x0000000c,0x0000000b,0x0000000d,0x00030047,
++0x00000029,0x00000002,0x00050048,0x00000029,
++0x00000000,0x0000000b,0x00000000,0x00030047,
++0x0000002e,0x00000002,0x00050048,0x0000002e,
++0x00000000,0x0000000b,0x00000000,0x00040047,
++0x00000051,0x0000001e,0x00000000,0x00040047,
++0x00000054,0x0000001e,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00030016,0x00000006,0x00000020,0x00040017,
++0x00000007,0x00000006,0x00000002,0x00040017,
++0x0000000a,0x00000006,0x00000003,0x00040020,
++0x0000000b,0x00000001,0x0000000a,0x0004003b,
++0x0000000b,0x0000000c,0x00000001,0x0004002b,
++0x00000006,0x0000000f,0x40000000,0x0004002b,
++0x00000006,0x00000011,0x3f800000,0x0005002c,
++0x00000007,0x00000012,0x00000011,0x00000011,
++0x0004002b,0x00000006,0x00000016,0x3e99999a,
++0x0004002b,0x00000006,0x00000019,0x3fc8f5c3,
++0x0004002b,0x00000006,0x00000021,0x3f000000,
++0x0005002c,0x00000007,0x00000023,0x00000021,
++0x00000021,0x00040017,0x00000028,0x00000006,
++0x00000004,0x0003001e,0x00000029,0x00000028,
++0x00040020,0x0000002a,0x00000003,0x00000029,
++0x0004003b,0x0000002a,0x0000002b,0x00000003,
++0x00040015,0x0000002c,0x00000020,0x00000001,
++0x0004002b,0x0000002c,0x0000002d,0x00000000,
++0x0003001e,0x0000002e,0x00000028,0x00040015,
++0x0000002f,0x00000020,0x00000000,0x0004002b,
++0x0000002f,0x00000030,0x00000020,0x0004001c,
++0x00000031,0x0000002e,0x00000030,0x00040020,
++0x00000032,0x00000001,0x00000031,0x0004003b,
++0x00000032,0x00000033,0x00000001,0x00040020,
++0x00000034,0x00000001,0x00000028,0x0004002b,
++0x0000002c,0x00000037,0x00000001,0x0004002b,
++0x0000002c,0x00000040,0x00000002,0x0004002b,
++0x0000002c,0x00000043,0x00000003,0x00040020,
++0x0000004f,0x00000003,0x00000028,0x0004003b,
++0x0000004f,0x00000051,0x00000003,0x0004001c,
++0x00000052,0x00000028,0x00000030,0x00040020,
++0x00000053,0x00000001,0x00000052,0x0004003b,
++0x00000053,0x00000054,0x00000001,0x00050036,
++0x00000002,0x00000004,0x00000000,0x00000003,
++0x000200f8,0x00000005,0x0004003d,0x0000000a,
++0x0000000d,0x0000000c,0x0007004f,0x00000007,
++0x0000000e,0x0000000d,0x0000000d,0x00000000,
++0x00000001,0x0005008e,0x00000007,0x00000010,
++0x0000000e,0x0000000f,0x00050083,0x00000007,
++0x00000013,0x00000010,0x00000012,0x0007004f,
++0x00000007,0x00000018,0x00000013,0x00000013,
++0x00000001,0x00000000,0x0005008e,0x00000007,
++0x0000001a,0x00000018,0x00000019,0x0006000c,
++0x00000007,0x0000001b,0x00000001,0x0000000e,
++0x0000001a,0x0005008e,0x00000007,0x0000001c,
++0x0000001b,0x00000016,0x00050083,0x00000007,
++0x0000001d,0x00000012,0x0000001c,0x00050085,
++0x00000007,0x0000001e,0x00000013,0x0000001d,
++0x0005008e,0x00000007,0x00000022,0x0000001e,
++0x00000021,0x00050081,0x00000007,0x00000024,
++0x00000022,0x00000023,0x00060041,0x00000034,
++0x00000035,0x00000033,0x0000002d,0x0000002d,
++0x0004003d,0x00000028,0x00000036,0x00000035,
++0x00060041,0x00000034,0x00000038,0x00000033,
++0x00000037,0x0000002d,0x0004003d,0x00000028,
++0x00000039,0x00000038,0x00050051,0x00000006,
++0x0000003d,0x00000024,0x00000001,0x00070050,
++0x00000028,0x0000003e,0x0000003d,0x0000003d,
++0x0000003d,0x0000003d,0x0008000c,0x00000028,
++0x0000003f,0x00000001,0x0000002e,0x00000036,
++0x00000039,0x0000003e,0x00060041,0x00000034,
++0x00000041,0x00000033,0x00000040,0x0000002d,
++0x0004003d,0x00000028,0x00000042,0x00000041,
++0x00060041,0x00000034,0x00000044,0x00000033,
++0x00000043,0x0000002d,0x0004003d,0x00000028,
++0x00000045,0x00000044,0x0008000c,0x00000028,
++0x00000049,0x00000001,0x0000002e,0x00000042,
++0x00000045,0x0000003e,0x00050051,0x00000006,
++0x0000004c,0x00000024,0x00000000,0x00070050,
++0x00000028,0x0000004d,0x0000004c,0x0000004c,
++0x0000004c,0x0000004c,0x0008000c,0x00000028,
++0x0000004e,0x00000001,0x0000002e,0x0000003f,
++0x00000049,0x0000004d,0x00050041,0x0000004f,
++0x00000050,0x0000002b,0x0000002d,0x0003003e,
++0x00000050,0x0000004e,0x00050041,0x00000034,
++0x00000055,0x00000054,0x0000002d,0x0004003d,
++0x00000028,0x00000056,0x00000055,0x00050041,
++0x00000034,0x00000057,0x00000054,0x00000037,
++0x0004003d,0x00000028,0x00000058,0x00000057,
++0x00050051,0x00000006,0x0000005a,0x0000000d,
++0x00000001,0x00070050,0x00000028,0x0000005b,
++0x0000005a,0x0000005a,0x0000005a,0x0000005a,
++0x0008000c,0x00000028,0x0000005c,0x00000001,
++0x0000002e,0x00000056,0x00000058,0x0000005b,
++0x00050041,0x00000034,0x0000005d,0x00000054,
++0x00000040,0x0004003d,0x00000028,0x0000005e,
++0x0000005d,0x00050041,0x00000034,0x0000005f,
++0x00000054,0x00000043,0x0004003d,0x00000028,
++0x00000060,0x0000005f,0x0008000c,0x00000028,
++0x00000064,0x00000001,0x0000002e,0x0000005e,
++0x00000060,0x0000005b,0x00050051,0x00000006,
++0x00000066,0x0000000d,0x00000000,0x00070050,
++0x00000028,0x00000067,0x00000066,0x00000066,
++0x00000066,0x00000066,0x0008000c,0x00000028,
++0x00000068,0x00000001,0x0000002e,0x0000005c,
++0x00000064,0x00000067,0x0003003e,0x00000051,
++0x00000068,0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1f117b72488e404738b17247cedc36eb1042d80
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom
+@@ -0,0 +1,24 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(triangles) in;
++layout(triangle_strip, max_vertices = 3) out;
++
++in gl_PerVertex {
++   vec4 gl_Position;
++} gl_in[];
++
++out gl_PerVertex {
++   vec4 gl_Position;
++};
++
++layout(location = 0) in vec4 v_evaluated_color[];
++layout(location = 0) out vec4 v_fragment_color;
++
++void main(void)
++{
++   for (int ndx = 0; ndx < gl_in.length(); ++ndx) {
++      gl_Position = gl_in[ndx].gl_Position;
++      v_fragment_color = v_evaluated_color[ndx];
++      EmitVertex();
++   }
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9a5064a55bdd91d33deda9d832268b63872bd90
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/triangles.geom.h
+@@ -0,0 +1,57 @@
++{0x07230203,0x00010600,0x000d000b,0x0000002f,
++0x00000000,0x00020011,0x00000002,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x0009000f,0x00000003,0x00000004,0x6e69616d,
++0x00000000,0x00000017,0x0000001d,0x00000024,
++0x00000027,0x00030010,0x00000004,0x00000016,
++0x00040010,0x00000004,0x00000000,0x00000001,
++0x00030010,0x00000004,0x0000001d,0x00040010,
++0x00000004,0x0000001a,0x00000003,0x00030047,
++0x00000015,0x00000002,0x00050048,0x00000015,
++0x00000000,0x0000000b,0x00000000,0x00030047,
++0x00000018,0x00000002,0x00050048,0x00000018,
++0x00000000,0x0000000b,0x00000000,0x00040047,
++0x00000024,0x0000001e,0x00000000,0x00040047,
++0x00000027,0x0000001e,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00040015,0x00000006,0x00000020,0x00000001,
++0x0004002b,0x00000006,0x00000009,0x00000000,
++0x0004002b,0x00000006,0x00000010,0x00000003,
++0x00020014,0x00000011,0x00030016,0x00000013,
++0x00000020,0x00040017,0x00000014,0x00000013,
++0x00000004,0x0003001e,0x00000015,0x00000014,
++0x00040020,0x00000016,0x00000003,0x00000015,
++0x0004003b,0x00000016,0x00000017,0x00000003,
++0x0003001e,0x00000018,0x00000014,0x00040015,
++0x00000019,0x00000020,0x00000000,0x0004002b,
++0x00000019,0x0000001a,0x00000003,0x0004001c,
++0x0000001b,0x00000018,0x0000001a,0x00040020,
++0x0000001c,0x00000001,0x0000001b,0x0004003b,
++0x0000001c,0x0000001d,0x00000001,0x00040020,
++0x0000001f,0x00000001,0x00000014,0x00040020,
++0x00000022,0x00000003,0x00000014,0x0004003b,
++0x00000022,0x00000024,0x00000003,0x0004001c,
++0x00000025,0x00000014,0x0000001a,0x00040020,
++0x00000026,0x00000001,0x00000025,0x0004003b,
++0x00000026,0x00000027,0x00000001,0x0004002b,
++0x00000006,0x0000002c,0x00000001,0x00050036,
++0x00000002,0x00000004,0x00000000,0x00000003,
++0x000200f8,0x00000005,0x000200f9,0x0000000a,
++0x000200f8,0x0000000a,0x000700f5,0x00000006,
++0x0000002e,0x00000009,0x00000005,0x0000002d,
++0x0000000b,0x000500b1,0x00000011,0x00000012,
++0x0000002e,0x00000010,0x000400f6,0x0000000c,
++0x0000000b,0x00000000,0x000400fa,0x00000012,
++0x0000000b,0x0000000c,0x000200f8,0x0000000b,
++0x00060041,0x0000001f,0x00000020,0x0000001d,
++0x0000002e,0x00000009,0x0004003d,0x00000014,
++0x00000021,0x00000020,0x00050041,0x00000022,
++0x00000023,0x00000017,0x00000009,0x0003003e,
++0x00000023,0x00000021,0x00050041,0x0000001f,
++0x00000029,0x00000027,0x0000002e,0x0004003d,
++0x00000014,0x0000002a,0x00000029,0x0003003e,
++0x00000024,0x0000002a,0x000100da,0x00050080,
++0x00000006,0x0000002d,0x0000002e,0x0000002c,
++0x000200f9,0x0000000a,0x000200f8,0x0000000c,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese
+new file mode 100644
+index 0000000000000000000000000000000000000000..47d0d1a1813a0ff8d9b07649c37ae62d8df74ad5
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese
+@@ -0,0 +1,28 @@
++#version 450
++/* SPDX-License-Identifier: MIT */
++layout(triangles) in;
++
++in gl_PerVertex {
++   vec4 gl_Position;
++} gl_in[gl_MaxPatchVertices];
++
++out gl_PerVertex {
++   vec4 gl_Position;
++};
++
++layout(location = 0) in vec4 v_patch_color[];
++layout(location = 0) out vec4 v_evaluated_color;
++
++void main(void)
++{
++   vec3 weights = vec3(pow(gl_TessCoord.x, 1.3), pow(gl_TessCoord.y, 1.3),
++                       pow(gl_TessCoord.z, 1.3));
++   vec3 cweights = gl_TessCoord;
++   gl_Position = vec4(weights.x * gl_in[0].gl_Position.xyz +
++                         weights.y * gl_in[1].gl_Position.xyz +
++                         weights.z * gl_in[2].gl_Position.xyz,
++                      1.0);
++   v_evaluated_color = cweights.x * v_patch_color[0] +
++                       cweights.y * v_patch_color[1] +
++                       cweights.z * v_patch_color[2];
++}
+diff --git a/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese.h b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..71afd071c3148a7e44e16d621599224b4fc3e786
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/tess_passthrough_shaders/tris.tese.h
+@@ -0,0 +1,107 @@
++{0x07230203,0x00010600,0x000d000b,0x0000005d,
++0x00000000,0x00020011,0x00000003,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x000a000f,0x00000002,0x00000004,0x6e69616d,
++0x00000000,0x0000000b,0x00000021,0x0000002b,
++0x00000048,0x0000004d,0x00030010,0x00000004,
++0x00000016,0x00030010,0x00000004,0x00000001,
++0x00030010,0x00000004,0x00000005,0x00040047,
++0x0000000b,0x0000000b,0x0000000d,0x00030047,
++0x0000001f,0x00000002,0x00050048,0x0000001f,
++0x00000000,0x0000000b,0x00000000,0x00030047,
++0x00000027,0x00000002,0x00050048,0x00000027,
++0x00000000,0x0000000b,0x00000000,0x00040047,
++0x00000048,0x0000001e,0x00000000,0x00040047,
++0x0000004d,0x0000001e,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00030016,0x00000006,0x00000020,0x00040017,
++0x00000007,0x00000006,0x00000003,0x00040020,
++0x0000000a,0x00000001,0x00000007,0x0004003b,
++0x0000000a,0x0000000b,0x00000001,0x00040015,
++0x0000000c,0x00000020,0x00000000,0x0004002b,
++0x0000000c,0x0000000d,0x00000000,0x00040020,
++0x0000000e,0x00000001,0x00000006,0x0004002b,
++0x00000006,0x00000011,0x3fa66666,0x0004002b,
++0x0000000c,0x00000013,0x00000001,0x0004002b,
++0x0000000c,0x00000017,0x00000002,0x00040017,
++0x0000001e,0x00000006,0x00000004,0x0003001e,
++0x0000001f,0x0000001e,0x00040020,0x00000020,
++0x00000003,0x0000001f,0x0004003b,0x00000020,
++0x00000021,0x00000003,0x00040015,0x00000022,
++0x00000020,0x00000001,0x0004002b,0x00000022,
++0x00000023,0x00000000,0x0003001e,0x00000027,
++0x0000001e,0x0004002b,0x0000000c,0x00000028,
++0x00000020,0x0004001c,0x00000029,0x00000027,
++0x00000028,0x00040020,0x0000002a,0x00000001,
++0x00000029,0x0004003b,0x0000002a,0x0000002b,
++0x00000001,0x00040020,0x0000002c,0x00000001,
++0x0000001e,0x0004002b,0x00000022,0x00000033,
++0x00000001,0x0004002b,0x00000022,0x0000003b,
++0x00000002,0x0004002b,0x00000006,0x00000041,
++0x3f800000,0x00040020,0x00000046,0x00000003,
++0x0000001e,0x0004003b,0x00000046,0x00000048,
++0x00000003,0x0004001c,0x0000004b,0x0000001e,
++0x00000028,0x00040020,0x0000004c,0x00000001,
++0x0000004b,0x0004003b,0x0000004c,0x0000004d,
++0x00000001,0x00050036,0x00000002,0x00000004,
++0x00000000,0x00000003,0x000200f8,0x00000005,
++0x00050041,0x0000000e,0x0000000f,0x0000000b,
++0x0000000d,0x0004003d,0x00000006,0x00000010,
++0x0000000f,0x0007000c,0x00000006,0x00000012,
++0x00000001,0x0000001a,0x00000010,0x00000011,
++0x00050041,0x0000000e,0x00000014,0x0000000b,
++0x00000013,0x0004003d,0x00000006,0x00000015,
++0x00000014,0x0007000c,0x00000006,0x00000016,
++0x00000001,0x0000001a,0x00000015,0x00000011,
++0x00050041,0x0000000e,0x00000018,0x0000000b,
++0x00000017,0x0004003d,0x00000006,0x00000019,
++0x00000018,0x0007000c,0x00000006,0x0000001a,
++0x00000001,0x0000001a,0x00000019,0x00000011,
++0x0004003d,0x00000007,0x0000001d,0x0000000b,
++0x00060041,0x0000002c,0x0000002d,0x0000002b,
++0x00000023,0x00000023,0x0004003d,0x0000001e,
++0x0000002e,0x0000002d,0x0008004f,0x00000007,
++0x0000002f,0x0000002e,0x0000002e,0x00000000,
++0x00000001,0x00000002,0x0005008e,0x00000007,
++0x00000030,0x0000002f,0x00000012,0x00060041,
++0x0000002c,0x00000034,0x0000002b,0x00000033,
++0x00000023,0x0004003d,0x0000001e,0x00000035,
++0x00000034,0x0008004f,0x00000007,0x00000036,
++0x00000035,0x00000035,0x00000000,0x00000001,
++0x00000002,0x0005008e,0x00000007,0x00000037,
++0x00000036,0x00000016,0x00050081,0x00000007,
++0x00000038,0x00000030,0x00000037,0x00060041,
++0x0000002c,0x0000003c,0x0000002b,0x0000003b,
++0x00000023,0x0004003d,0x0000001e,0x0000003d,
++0x0000003c,0x0008004f,0x00000007,0x0000003e,
++0x0000003d,0x0000003d,0x00000000,0x00000001,
++0x00000002,0x0005008e,0x00000007,0x0000003f,
++0x0000003e,0x0000001a,0x00050081,0x00000007,
++0x00000040,0x00000038,0x0000003f,0x00050051,
++0x00000006,0x00000042,0x00000040,0x00000000,
++0x00050051,0x00000006,0x00000043,0x00000040,
++0x00000001,0x00050051,0x00000006,0x00000044,
++0x00000040,0x00000002,0x00070050,0x0000001e,
++0x00000045,0x00000042,0x00000043,0x00000044,
++0x00000041,0x00050041,0x00000046,0x00000047,
++0x00000021,0x00000023,0x0003003e,0x00000047,
++0x00000045,0x00050051,0x00000006,0x0000004a,
++0x0000001d,0x00000000,0x00050041,0x0000002c,
++0x0000004e,0x0000004d,0x00000023,0x0004003d,
++0x0000001e,0x0000004f,0x0000004e,0x0005008e,
++0x0000001e,0x00000050,0x0000004f,0x0000004a,
++0x00050051,0x00000006,0x00000052,0x0000001d,
++0x00000001,0x00050041,0x0000002c,0x00000053,
++0x0000004d,0x00000033,0x0004003d,0x0000001e,
++0x00000054,0x00000053,0x0005008e,0x0000001e,
++0x00000055,0x00000054,0x00000052,0x00050081,
++0x0000001e,0x00000056,0x00000050,0x00000055,
++0x00050051,0x00000006,0x00000058,0x0000001d,
++0x00000002,0x00050041,0x0000002c,0x00000059,
++0x0000004d,0x0000003b,0x0004003d,0x0000001e,
++0x0000005a,0x00000059,0x0005008e,0x0000001e,
++0x0000005b,0x0000005a,0x00000058,0x00050081,
++0x0000001e,0x0000005c,0x00000056,0x0000005b,
++0x0003003e,0x00000048,0x0000005c,0x000100fd,
++0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/test_tes_sampler_dynamic_indexing.cpp b/src/kosmickrisp/vulkan/tests/test_tes_sampler_dynamic_indexing.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..85a10b7adbf08a26dc071ab4498d942bffe3ea1c
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/test_tes_sampler_dynamic_indexing.cpp
+@@ -0,0 +1,682 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/* The dEQP dynamically uniform variant of the tessellation evaluation sampler
++ * indexing tests: every lookup index comes from the executor's input record,
++ * so the emulated evaluation stage computes four descriptor addresses from
++ * storage buffer loads.  Metal loses the first lookup's texel in that kernel
++ * when the kernel is also compiled for a small threadgroup (KK_WORKAROUND_16),
++ * and the wrong texel is only visible past the first few tessellated vertices.
++ */
++
++#define VK_NO_PROTOTYPES
++#include <vulkan/vulkan.h>
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <span>
++#include <vector>
++
++extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char *);
++
++static void require(bool ok, const char *operation, VkResult value = VK_SUCCESS)
++{
++   if (!ok) {
++      std::fprintf(stderr, "%s: %d\n", operation, value);
++      std::exit(1);
++   }
++}
++
++template <typename T> static T load(VkInstance instance, const char *name)
++{
++   auto function = reinterpret_cast<T>(vkGetInstanceProcAddr(instance, name));
++   require(function != nullptr, name);
++   return function;
++}
++
++#define LOAD_I(name) auto name = load<PFN_##name>(instance, #name)
++#define LOAD_D(name)                                                           \
++   auto name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
++   require(name != nullptr, #name)
++
++static const uint32_t vertex_spirv[] =
++#include "tes_sampler_shaders/sampler.vert.h"
++;
++static const uint32_t tesc_spirv[] =
++#include "tes_sampler_shaders/sampler.tesc.h"
++;
++static const uint32_t tese_spirv[] =
++#include "tes_sampler_shaders/dynamic.tese.h"
++;
++static const uint32_t fragment_spirv[] =
++#include "tes_sampler_shaders/sampler.frag.h"
++;
++
++/* The dEQP tessellation evaluation executor draws one patch per two values and
++ * derives the record index from gl_PrimitiveID and gl_TessCoord. */
++static constexpr uint32_t kInvocations = 64;
++static constexpr uint32_t kTextures = 8;
++static constexpr uint32_t kLookups = 4;
++/* Distinct colors, and lookup indices that make a collapse to texture zero
++ * visible on every lookup but the first. */
++static constexpr uint8_t kColors[kTextures][4] = {
++   {125, 59, 107, 88},   {109, 227, 144, 57},  {18, 254, 110, 163},
++   {177, 125, 129, 162}, {79, 10, 48, 163},    {207, 30, 5, 29},
++   {19, 237, 79, 201},   {126, 109, 138, 96},
++};
++static constexpr int32_t kIndices[kLookups] = {0, 4, 3, 7};
++
++int main()
++{
++   VkInstance instance = VK_NULL_HANDLE;
++   LOAD_I(vkCreateInstance);
++   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++   app.pApplicationName = "tes-sampler-dynamic-indexing";
++   app.apiVersion = VK_API_VERSION_1_3;
++   VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++   instance_info.pApplicationInfo = &app;
++   auto result = vkCreateInstance(&instance_info, nullptr, &instance);
++   require(result == VK_SUCCESS, "create instance", result);
++   LOAD_I(vkDestroyInstance);
++   LOAD_I(vkEnumeratePhysicalDevices);
++   LOAD_I(vkGetPhysicalDeviceQueueFamilyProperties);
++   LOAD_I(vkGetPhysicalDeviceMemoryProperties);
++   LOAD_I(vkCreateDevice);
++   LOAD_I(vkGetDeviceProcAddr);
++   uint32_t physical_count = 0;
++   result = vkEnumeratePhysicalDevices(instance, &physical_count, nullptr);
++   require(result == VK_SUCCESS && physical_count, "physical device count", result);
++   std::vector<VkPhysicalDevice> physicals(physical_count);
++   result = vkEnumeratePhysicalDevices(instance, &physical_count, physicals.data());
++   require(result == VK_SUCCESS, "physical devices", result);
++
++   for (VkPhysicalDevice physical : physicals) {
++      uint32_t queue_count = 0;
++      vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, nullptr);
++      std::vector<VkQueueFamilyProperties> queues(queue_count);
++      vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, queues.data());
++      uint32_t queue = 0;
++      while (queue < queue_count && !(queues[queue].queueFlags & VK_QUEUE_GRAPHICS_BIT))
++         ++queue;
++      require(queue < queue_count, "graphics queue");
++      float priority = 1.0f;
++      VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++      queue_info.queueFamilyIndex = queue;
++      queue_info.queueCount = 1;
++      queue_info.pQueuePriorities = &priority;
++      VkPhysicalDeviceCustomBorderColorFeaturesEXT border{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
++      border.customBorderColors = VK_TRUE;
++      border.customBorderColorWithoutFormat = VK_TRUE;
++      VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT seamless{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT};
++      seamless.pNext = &border;
++      seamless.nonSeamlessCubeMap = VK_TRUE;
++      VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
++      provoking.pNext = &seamless;
++      provoking.provokingVertexLast = VK_TRUE;
++      VkPhysicalDeviceLineRasterizationFeaturesKHR line{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR};
++      line.pNext = &provoking;
++      line.rectangularLines = VK_TRUE;
++      VkPhysicalDeviceVulkan13Features features13{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++      features13.pNext = &line;
++      features13.dynamicRendering = VK_TRUE;
++      VkPhysicalDeviceFeatures features{};
++      features.tessellationShader = VK_TRUE;
++      features.imageCubeArray = VK_TRUE;
++      features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
++      features.vertexPipelineStoresAndAtomics = VK_TRUE;
++      features.robustBufferAccess = VK_TRUE;
++      const char *extensions[] = {VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
++                                  VK_KHR_LINE_RASTERIZATION_EXTENSION_NAME,
++                                  VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
++                                  VK_EXT_NON_SEAMLESS_CUBE_MAP_EXTENSION_NAME};
++      VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++      device_info.pNext = &features13;
++      device_info.queueCreateInfoCount = 1;
++      device_info.pQueueCreateInfos = &queue_info;
++      device_info.enabledExtensionCount =
++         sizeof(extensions) / sizeof(extensions[0]);
++      device_info.ppEnabledExtensionNames = extensions;
++      device_info.pEnabledFeatures = &features;
++      VkDevice device = VK_NULL_HANDLE;
++      result = vkCreateDevice(physical, &device_info, nullptr, &device);
++      require(result == VK_SUCCESS, "create device", result);
++
++      LOAD_D(vkDestroyDevice);
++      LOAD_D(vkCreateShaderModule);
++      LOAD_D(vkDestroyShaderModule);
++      LOAD_D(vkCreateDescriptorSetLayout);
++      LOAD_D(vkDestroyDescriptorSetLayout);
++      LOAD_D(vkCreateDescriptorPool);
++      LOAD_D(vkDestroyDescriptorPool);
++      LOAD_D(vkAllocateDescriptorSets);
++      LOAD_D(vkUpdateDescriptorSets);
++      LOAD_D(vkCreatePipelineLayout);
++      LOAD_D(vkDestroyPipelineLayout);
++      LOAD_D(vkCreateGraphicsPipelines);
++      LOAD_D(vkDestroyPipeline);
++      LOAD_D(vkCreateCommandPool);
++      LOAD_D(vkDestroyCommandPool);
++      LOAD_D(vkAllocateCommandBuffers);
++      LOAD_D(vkBeginCommandBuffer);
++      LOAD_D(vkEndCommandBuffer);
++      LOAD_D(vkCmdBeginRendering);
++      LOAD_D(vkCmdEndRendering);
++      LOAD_D(vkCmdBindPipeline);
++      LOAD_D(vkCmdBindDescriptorSets);
++      LOAD_D(vkCmdSetViewport);
++      LOAD_D(vkCmdSetScissor);
++      LOAD_D(vkCmdDraw);
++      LOAD_D(vkCmdCopyBufferToImage);
++      LOAD_D(vkCmdPipelineBarrier);
++      LOAD_D(vkGetDeviceQueue);
++      LOAD_D(vkQueueSubmit);
++      LOAD_D(vkQueueWaitIdle);
++      LOAD_D(vkCreateBuffer);
++      LOAD_D(vkDestroyBuffer);
++      LOAD_D(vkGetBufferMemoryRequirements);
++      LOAD_D(vkCreateImage);
++      LOAD_D(vkDestroyImage);
++      LOAD_D(vkGetImageMemoryRequirements);
++      LOAD_D(vkBindImageMemory);
++      LOAD_D(vkCreateImageView);
++      LOAD_D(vkDestroyImageView);
++      LOAD_D(vkCreateSampler);
++      LOAD_D(vkDestroySampler);
++      LOAD_D(vkAllocateMemory);
++      LOAD_D(vkFreeMemory);
++      LOAD_D(vkBindBufferMemory);
++      LOAD_D(vkMapMemory);
++      LOAD_D(vkUnmapMemory);
++      VkQueue device_queue = VK_NULL_HANDLE;
++      vkGetDeviceQueue(device, queue, 0, &device_queue);
++
++      VkPhysicalDeviceMemoryProperties memory_properties{};
++      vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
++      auto find_memory = [&](uint32_t bits, VkMemoryPropertyFlags wanted) {
++         for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
++            if ((bits & (1u << i)) &&
++                (memory_properties.memoryTypes[i].propertyFlags & wanted) == wanted)
++               return i;
++         }
++         require(false, "memory type");
++         return 0u;
++      };
++
++      struct Allocation {
++         VkBuffer buffer = VK_NULL_HANDLE;
++         VkDeviceMemory memory = VK_NULL_HANDLE;
++         void *mapped = nullptr;
++      };
++      auto make_buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage) {
++         Allocation out{};
++         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++         info.size = size;
++         info.usage = usage;
++         result = vkCreateBuffer(device, &info, nullptr, &out.buffer);
++         require(result == VK_SUCCESS, "create buffer", result);
++         VkMemoryRequirements requirements{};
++         vkGetBufferMemoryRequirements(device, out.buffer, &requirements);
++         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++         allocate.allocationSize = requirements.size;
++         allocate.memoryTypeIndex =
++            find_memory(requirements.memoryTypeBits,
++                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++         result = vkAllocateMemory(device, &allocate, nullptr, &out.memory);
++         require(result == VK_SUCCESS, "allocate buffer memory", result);
++         result = vkBindBufferMemory(device, out.buffer, out.memory, 0);
++         require(result == VK_SUCCESS, "bind buffer", result);
++         result = vkMapMemory(device, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped);
++         require(result == VK_SUCCESS, "map buffer", result);
++         return out;
++      };
++
++      const Allocation indices = make_buffer(
++         sizeof(kIndices), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++      std::memcpy(indices.mapped, kIndices, sizeof(kIndices));
++
++      /* One record per invocation: a cube direction and the four lookup
++       * indices, so each descriptor address depends on a storage buffer
++       * load. */
++      const VkDeviceSize input_size = kInvocations * 8 * sizeof(uint32_t);
++      const Allocation inputs =
++         make_buffer(input_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
++      std::memset(inputs.mapped, 0, input_size);
++      for (uint32_t invocation = 0; invocation < kInvocations; ++invocation) {
++         int32_t *record = static_cast<int32_t *>(inputs.mapped) + invocation * 8;
++         float *direction = reinterpret_cast<float *>(record);
++         direction[0] = 0.25f;
++         direction[1] = -0.25f;
++         direction[2] = 1.0f;
++         direction[3] = 0.0f;
++         for (uint32_t lookup = 0; lookup < kLookups; ++lookup)
++            record[4 + lookup] = kIndices[lookup];
++      }
++
++      const VkDeviceSize output_size = kInvocations * kLookups * 4 * sizeof(float);
++      const Allocation outputs =
++         make_buffer(output_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
++      /* A record the materializer never writes must fail the comparison, so
++       * seed the buffer with a value no lookup can produce. */
++      float *seed = static_cast<float *>(outputs.mapped);
++      for (size_t i = 0; i < output_size / sizeof(float); ++i)
++         seed[i] = -1.0f;
++
++      const Allocation staging = make_buffer(
++         kTextures * 6 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++      for (uint32_t t = 0; t < kTextures; ++t) {
++         for (uint32_t layer = 0; layer < 6; ++layer) {
++            std::memcpy(static_cast<uint8_t *>(staging.mapped) + (t * 6 + layer) * 4,
++                        kColors[t], 4);
++         }
++      }
++
++      /* One 1x1 cube array per texture, every face carrying the same texel so
++       * the sampled value identifies the descriptor and nothing else. */
++      std::array<VkImage, kTextures> images{};
++      std::array<VkDeviceMemory, kTextures> image_memory{};
++      std::array<VkImageView, kTextures> views{};
++      for (uint32_t t = 0; t < kTextures; ++t) {
++         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++         info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
++         info.imageType = VK_IMAGE_TYPE_2D;
++         info.format = VK_FORMAT_R8G8B8A8_UNORM;
++         info.extent = {1, 1, 1};
++         info.mipLevels = 1;
++         info.arrayLayers = 6;
++         info.samples = VK_SAMPLE_COUNT_1_BIT;
++         info.tiling = VK_IMAGE_TILING_OPTIMAL;
++         info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++         result = vkCreateImage(device, &info, nullptr, &images[t]);
++         require(result == VK_SUCCESS, "create image", result);
++         VkMemoryRequirements requirements{};
++         vkGetImageMemoryRequirements(device, images[t], &requirements);
++         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++         allocate.allocationSize = requirements.size;
++         allocate.memoryTypeIndex = find_memory(requirements.memoryTypeBits, 0);
++         result = vkAllocateMemory(device, &allocate, nullptr, &image_memory[t]);
++         require(result == VK_SUCCESS, "allocate image memory", result);
++         result = vkBindImageMemory(device, images[t], image_memory[t], 0);
++         require(result == VK_SUCCESS, "bind image", result);
++         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++         view.image = images[t];
++         view.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
++         view.format = VK_FORMAT_R8G8B8A8_UNORM;
++         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
++         result = vkCreateImageView(device, &view, nullptr, &views[t]);
++         require(result == VK_SUCCESS, "create image view", result);
++      }
++
++      VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++      sampler_info.magFilter = VK_FILTER_NEAREST;
++      sampler_info.minFilter = VK_FILTER_NEAREST;
++      sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++      sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++      sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++      VkSampler sampler = VK_NULL_HANDLE;
++      result = vkCreateSampler(device, &sampler_info, nullptr, &sampler);
++      require(result == VK_SUCCESS, "create sampler", result);
++
++      /* A tiny color attachment keeps rasterization enabled, which is what
++       * selects the generated line raster path for an isoline domain. */
++      VkImage target = VK_NULL_HANDLE;
++      VkDeviceMemory target_memory = VK_NULL_HANDLE;
++      VkImageView target_view = VK_NULL_HANDLE;
++      {
++         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++         info.imageType = VK_IMAGE_TYPE_2D;
++         info.format = VK_FORMAT_R8G8B8A8_UNORM;
++         info.extent = {64, 64, 1};
++         info.mipLevels = 1;
++         info.arrayLayers = 1;
++         info.samples = VK_SAMPLE_COUNT_1_BIT;
++         info.tiling = VK_IMAGE_TILING_OPTIMAL;
++         info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++         result = vkCreateImage(device, &info, nullptr, &target);
++         require(result == VK_SUCCESS, "create target", result);
++         VkMemoryRequirements requirements{};
++         vkGetImageMemoryRequirements(device, target, &requirements);
++         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++         allocate.allocationSize = requirements.size;
++         allocate.memoryTypeIndex = find_memory(requirements.memoryTypeBits, 0);
++         result = vkAllocateMemory(device, &allocate, nullptr, &target_memory);
++         require(result == VK_SUCCESS, "allocate target", result);
++         result = vkBindImageMemory(device, target, target_memory, 0);
++         require(result == VK_SUCCESS, "bind target", result);
++         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++         view.image = target;
++         view.viewType = VK_IMAGE_VIEW_TYPE_2D;
++         view.format = VK_FORMAT_R8G8B8A8_UNORM;
++         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++         result = vkCreateImageView(device, &view, nullptr, &target_view);
++         require(result == VK_SUCCESS, "create target view", result);
++      }
++
++      const VkDescriptorSetLayoutBinding bindings[] = {
++         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextures,
++          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr},
++         {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
++          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr},
++         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
++          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr},
++         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
++          VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, nullptr},
++      };
++      VkDescriptorSetLayoutCreateInfo set_layout_info{
++         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++      set_layout_info.bindingCount = 4;
++      set_layout_info.pBindings = bindings;
++      VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
++      result = vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr, &set_layout);
++      require(result == VK_SUCCESS, "create set layout", result);
++
++      const VkDescriptorPoolSize sizes[] = {
++         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTextures},
++         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
++         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
++      };
++      VkDescriptorPoolCreateInfo pool_create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++      pool_create.maxSets = 1;
++      pool_create.poolSizeCount = 3;
++      pool_create.pPoolSizes = sizes;
++      VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
++      result = vkCreateDescriptorPool(device, &pool_create, nullptr, &descriptor_pool);
++      require(result == VK_SUCCESS, "create descriptor pool", result);
++      VkDescriptorSetAllocateInfo set_allocate{
++         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++      set_allocate.descriptorPool = descriptor_pool;
++      set_allocate.descriptorSetCount = 1;
++      set_allocate.pSetLayouts = &set_layout;
++      VkDescriptorSet set = VK_NULL_HANDLE;
++      result = vkAllocateDescriptorSets(device, &set_allocate, &set);
++      require(result == VK_SUCCESS, "allocate descriptor set", result);
++
++      std::array<VkDescriptorImageInfo, kTextures> image_infos{};
++      for (uint32_t t = 0; t < kTextures; ++t) {
++         image_infos[t].sampler = sampler;
++         image_infos[t].imageView = views[t];
++         image_infos[t].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++      }
++      const VkDescriptorBufferInfo index_info{indices.buffer, 0, sizeof(kIndices)};
++      const VkDescriptorBufferInfo input_info{inputs.buffer, 0, input_size};
++      const VkDescriptorBufferInfo output_info{outputs.buffer, 0, output_size};
++      VkWriteDescriptorSet writes[4]{};
++      writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++      writes[0].dstSet = set;
++      writes[0].dstBinding = 0;
++      writes[0].descriptorCount = kTextures;
++      writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++      writes[0].pImageInfo = image_infos.data();
++      writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++      writes[1].dstSet = set;
++      writes[1].dstBinding = 1;
++      writes[1].descriptorCount = 1;
++      writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++      writes[1].pBufferInfo = &index_info;
++      writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++      writes[2].dstSet = set;
++      writes[2].dstBinding = 2;
++      writes[2].descriptorCount = 1;
++      writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++      writes[2].pBufferInfo = &input_info;
++      writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++      writes[3].dstSet = set;
++      writes[3].dstBinding = 3;
++      writes[3].descriptorCount = 1;
++      writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++      writes[3].pBufferInfo = &output_info;
++      vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
++
++      VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++      layout_info.setLayoutCount = 1;
++      layout_info.pSetLayouts = &set_layout;
++      VkPipelineLayout layout = VK_NULL_HANDLE;
++      result = vkCreatePipelineLayout(device, &layout_info, nullptr, &layout);
++      require(result == VK_SUCCESS, "create pipeline layout", result);
++
++      const std::span<const uint32_t> code[] = {vertex_spirv, tesc_spirv, tese_spirv,
++                                                fragment_spirv};
++      const VkShaderStageFlagBits stages[] = {
++         VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
++         VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
++      std::array<VkPipelineShaderStageCreateInfo, 4> stage_infos{};
++      std::array<VkShaderModule, 4> modules{};
++      for (uint32_t i = 0; i < 4; ++i) {
++         VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++         module_info.codeSize = code[i].size_bytes();
++         module_info.pCode = code[i].data();
++         result = vkCreateShaderModule(device, &module_info, nullptr, &modules[i]);
++         require(result == VK_SUCCESS, "create module", result);
++         stage_infos[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
++         stage_infos[i].stage = stages[i];
++         stage_infos[i].module = modules[i];
++         stage_infos[i].pName = "main";
++      }
++
++      VkPipelineVertexInputStateCreateInfo vi{
++         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++      VkPipelineInputAssemblyStateCreateInfo ia{
++         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
++      ia.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
++      VkPipelineTessellationStateCreateInfo ts{
++         VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
++      ts.patchControlPoints = 2;
++      VkPipelineViewportStateCreateInfo vp{
++         VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
++      vp.viewportCount = 1;
++      vp.scissorCount = 1;
++      /* GL's last-vertex provoking convention and rectangular lines are what
++       * make the driver rasterize isolines through generated geometry. */
++      VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking_state{
++         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
++      provoking_state.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++      VkPipelineRasterizationLineStateCreateInfoKHR line_state{
++         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR};
++      line_state.pNext = &provoking_state;
++      line_state.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_KHR;
++      VkPipelineRasterizationStateCreateInfo rs{
++         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
++      rs.pNext = &line_state;
++      rs.rasterizerDiscardEnable = VK_FALSE;
++      rs.polygonMode = VK_POLYGON_MODE_FILL;
++      rs.cullMode = VK_CULL_MODE_NONE;
++      rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
++      rs.lineWidth = 1.0f;
++      VkPipelineMultisampleStateCreateInfo ms{
++         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
++      ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
++      VkPipelineColorBlendAttachmentState blend_attachment{};
++      blend_attachment.colorWriteMask = 0xf;
++      VkPipelineColorBlendStateCreateInfo cb{
++         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
++      cb.attachmentCount = 1;
++      cb.pAttachments = &blend_attachment;
++      const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT,
++                                               VK_DYNAMIC_STATE_SCISSOR};
++      VkPipelineDynamicStateCreateInfo dyn{
++         VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
++      dyn.dynamicStateCount = 2;
++      dyn.pDynamicStates = dynamic_states;
++      const VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
++      VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
++      rendering.colorAttachmentCount = 1;
++      rendering.pColorAttachmentFormats = &color_format;
++      VkGraphicsPipelineCreateInfo pipeline_info{
++         VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
++      pipeline_info.pNext = &rendering;
++      pipeline_info.stageCount = 4;
++      pipeline_info.pStages = stage_infos.data();
++      pipeline_info.pVertexInputState = &vi;
++      pipeline_info.pInputAssemblyState = &ia;
++      pipeline_info.pTessellationState = &ts;
++      pipeline_info.pViewportState = &vp;
++      pipeline_info.pRasterizationState = &rs;
++      pipeline_info.pMultisampleState = &ms;
++      pipeline_info.pColorBlendState = &cb;
++      pipeline_info.pDynamicState = &dyn;
++      pipeline_info.layout = layout;
++      VkPipeline pipeline = VK_NULL_HANDLE;
++      result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info,
++                                         nullptr, &pipeline);
++      require(result == VK_SUCCESS, "create pipeline", result);
++      for (VkShaderModule module : modules)
++         vkDestroyShaderModule(device, module, nullptr);
++
++      VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++      pool_info.queueFamilyIndex = queue;
++      VkCommandPool pool = VK_NULL_HANDLE;
++      result = vkCreateCommandPool(device, &pool_info, nullptr, &pool);
++      require(result == VK_SUCCESS, "create command pool", result);
++      VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++      allocate.commandPool = pool;
++      allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++      allocate.commandBufferCount = 1;
++      VkCommandBuffer command = VK_NULL_HANDLE;
++      result = vkAllocateCommandBuffers(device, &allocate, &command);
++      require(result == VK_SUCCESS, "allocate command", result);
++
++      VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++      begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++      result = vkBeginCommandBuffer(command, &begin);
++      require(result == VK_SUCCESS, "begin command", result);
++      std::array<VkImageMemoryBarrier, kTextures> to_transfer{};
++      for (uint32_t t = 0; t < kTextures; ++t) {
++         to_transfer[t] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++         to_transfer[t].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++         to_transfer[t].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++         to_transfer[t].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++         to_transfer[t].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++         to_transfer[t].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++         to_transfer[t].image = images[t];
++         to_transfer[t].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
++      }
++      vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
++                           kTextures, to_transfer.data());
++      for (uint32_t t = 0; t < kTextures; ++t) {
++         VkBufferImageCopy copy{};
++         copy.bufferOffset = t * 6 * 4;
++         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 6};
++         copy.imageExtent = {1, 1, 1};
++         vkCmdCopyBufferToImage(command, staging.buffer, images[t],
++                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++      }
++      std::array<VkImageMemoryBarrier, kTextures> to_sample{};
++      for (uint32_t t = 0; t < kTextures; ++t) {
++         to_sample[t] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++         to_sample[t].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++         to_sample[t].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++         to_sample[t].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++         to_sample[t].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++         to_sample[t].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++         to_sample[t].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++         to_sample[t].image = images[t];
++         to_sample[t].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6};
++      }
++      VkImageMemoryBarrier target_barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++      target_barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++      target_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++      target_barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++      target_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      target_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      target_barrier.image = target;
++      target_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++      vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, nullptr, 0, nullptr,
++                           kTextures, to_sample.data());
++      vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
++                           0, nullptr, 1, &target_barrier);
++
++      VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
++      color.imageView = target_view;
++      color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++      color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++      color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++      VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};
++      render.renderArea.extent = {64, 64};
++      render.layerCount = 1;
++      render.colorAttachmentCount = 1;
++      render.pColorAttachments = &color;
++      vkCmdBeginRendering(command, &render);
++      const VkViewport viewport{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
++      const VkRect2D scissor{{0, 0}, {64, 64}};
++      vkCmdSetViewport(command, 0, 1, &viewport);
++      vkCmdSetScissor(command, 0, 1, &scissor);
++      vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++      vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
++                              &set, 0, nullptr);
++      vkCmdDraw(command, kInvocations, 1, 0, 0);
++      vkCmdEndRendering(command);
++      VkMemoryBarrier host_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++      host_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++      host_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++      vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
++                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host_barrier, 0, nullptr, 0,
++                           nullptr);
++      result = vkEndCommandBuffer(command);
++      require(result == VK_SUCCESS, "end command", result);
++      VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++      submit.commandBufferCount = 1;
++      submit.pCommandBuffers = &command;
++      result = vkQueueSubmit(device_queue, 1, &submit, VK_NULL_HANDLE);
++      require(result == VK_SUCCESS, "submit", result);
++      result = vkQueueWaitIdle(device_queue);
++      require(result == VK_SUCCESS, "wait", result);
++
++      const float *values = static_cast<const float *>(outputs.mapped);
++      unsigned failures = 0;
++      for (uint32_t invocation = 0; invocation < kInvocations; ++invocation) {
++         for (uint32_t lookup = 0; lookup < kLookups; ++lookup) {
++            const uint8_t *expected = kColors[kIndices[lookup]];
++            for (uint32_t c = 0; c < 4; ++c) {
++               const float got = values[(invocation * kLookups + lookup) * 4 + c];
++               const float want = float(expected[c]) / 255.0f;
++               if (got < want - 1.0f / 512.0f || got > want + 1.0f / 512.0f) {
++                  if (failures < 16)
++                     std::fprintf(stderr,
++                                  "invocation %u lookup %u component %u: got %f expected %f\n",
++                                  invocation, lookup, c, got, want);
++                  ++failures;
++                  break;
++               }
++            }
++         }
++      }
++      require(failures == 0, "dynamically uniform tessellation evaluation sampler indexing");
++      std::printf("%u tessellated invocations x %u dynamic sampler lookups matched\n",
++                  kInvocations, kLookups);
++
++      vkDestroyCommandPool(device, pool, nullptr);
++      vkDestroyPipeline(device, pipeline, nullptr);
++      vkDestroyPipelineLayout(device, layout, nullptr);
++      vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
++      vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
++      vkDestroyImageView(device, target_view, nullptr);
++      vkDestroyImage(device, target, nullptr);
++      vkFreeMemory(device, target_memory, nullptr);
++      vkDestroySampler(device, sampler, nullptr);
++      for (uint32_t t = 0; t < kTextures; ++t) {
++         vkDestroyImageView(device, views[t], nullptr);
++         vkDestroyImage(device, images[t], nullptr);
++         vkFreeMemory(device, image_memory[t], nullptr);
++      }
++      for (const Allocation *allocation : {&indices, &inputs, &outputs, &staging}) {
++         vkUnmapMemory(device, allocation->memory);
++         vkDestroyBuffer(device, allocation->buffer, nullptr);
++         vkFreeMemory(device, allocation->memory, nullptr);
++      }
++      vkDestroyDevice(device, nullptr);
++   }
++   vkDestroyInstance(instance, nullptr);
++   return 0;
++}
+diff --git a/src/kosmickrisp/vulkan/tests/test_tess_passthrough_geometry.cpp b/src/kosmickrisp/vulkan/tests/test_tess_passthrough_geometry.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7de8f71429df79685386b49762e196236b046bd
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/test_tess_passthrough_geometry.cpp
+@@ -0,0 +1,664 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Attaching a geometry shader that re-emits the tessellated primitive
++ * unchanged must not change the rasterized image.  The tessellation
++ * evaluation stage is emulated in compute when a geometry shader is present
++ * and consumed by the hardware vertex stage when it is not, so both consumers
++ * must place, order and shade the same primitives.  Additive blending makes a
++ * duplicated, dropped or reordered primitive visible as a brightness change.
++ */
++
++#define VK_NO_PROTOTYPES
++#include <vulkan/vulkan.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char *);
++
++static void require(bool ok, const char *operation, VkResult value = VK_SUCCESS)
++{
++   if (!ok) {
++      std::fprintf(stderr, "%s: %d\n", operation, value);
++      std::exit(1);
++   }
++}
++
++template <typename T> static T load(VkInstance instance, const char *name)
++{
++   auto function = reinterpret_cast<T>(vkGetInstanceProcAddr(instance, name));
++   require(function != nullptr, name);
++   return function;
++}
++
++#define LOAD_I(name) auto name = load<PFN_##name>(instance, #name)
++#define LOAD_D(name)                                                             \
++   auto name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
++   require(name != nullptr, #name)
++
++static const uint32_t vertex_spirv[] =
++#include "tess_passthrough_shaders/passthrough.vert.h"
++;
++static const uint32_t control_spirv[] =
++#include "tess_passthrough_shaders/passthrough.tesc.h"
++;
++static const uint32_t tris_spirv[] =
++#include "tess_passthrough_shaders/tris.tese.h"
++;
++static const uint32_t quads_spirv[] =
++#include "tess_passthrough_shaders/quads.tese.h"
++;
++static const uint32_t isolines_spirv[] =
++#include "tess_passthrough_shaders/isolines.tese.h"
++;
++static const uint32_t triangle_geometry_spirv[] =
++#include "tess_passthrough_shaders/triangles.geom.h"
++;
++static const uint32_t line_geometry_spirv[] =
++#include "tess_passthrough_shaders/lines.geom.h"
++;
++static const uint32_t fragment_spirv[] =
++#include "tess_passthrough_shaders/passthrough.frag.h"
++;
++
++/* dEQP renders the patch into a 128x128 target. */
++static constexpr uint32_t kExtent = 128;
++static constexpr uint32_t kPasses = 2;
++
++struct Domain {
++   const char *name;
++   const uint32_t *evaluation;
++   size_t evaluation_size;
++   const uint32_t *geometry;
++   size_t geometry_size;
++   uint32_t patch_vertices;
++};
++
++static const Domain kDomains[] = {
++   {"tris", tris_spirv, sizeof(tris_spirv), triangle_geometry_spirv,
++    sizeof(triangle_geometry_spirv), 3},
++   {"quads", quads_spirv, sizeof(quads_spirv), triangle_geometry_spirv,
++    sizeof(triangle_geometry_spirv), 4},
++   {"isolines", isolines_spirv, sizeof(isolines_spirv), line_geometry_spirv,
++    sizeof(line_geometry_spirv), 4},
++};
++
++/* dEQP's position-deviation comparison: a pixel passes when some pixel within
++ * the deviation window of the other image matches it within the threshold. */
++static uint32_t compare_images(const uint8_t *without, const uint8_t *with,
++                               uint32_t threshold, int deviation)
++{
++   auto matches = [&](const uint8_t *a, const uint8_t *b) {
++      for (uint32_t c = 0; c < 3; ++c) {
++         if (uint32_t(std::abs(int(a[c]) - int(b[c]))) > threshold)
++            return false;
++      }
++      return true;
++   };
++   auto found_near = [&](const uint8_t *value, const uint8_t *image, int x,
++                         int y) {
++      for (int dy = -deviation; dy <= deviation; ++dy) {
++         for (int dx = -deviation; dx <= deviation; ++dx) {
++            const int nx = x + dx;
++            const int ny = y + dy;
++            if (nx < 0 || ny < 0 || nx >= int(kExtent) || ny >= int(kExtent))
++               continue;
++            if (matches(value, image + (size_t(ny) * kExtent + nx) * 4))
++               return true;
++         }
++      }
++      return false;
++   };
++
++   uint32_t failing = 0;
++   for (int y = 0; y < int(kExtent); ++y) {
++      for (int x = 0; x < int(kExtent); ++x) {
++         const size_t offset = (size_t(y) * kExtent + x) * 4;
++         if (matches(without + offset, with + offset))
++            continue;
++         if (found_near(without + offset, with, x, y) &&
++             found_near(with + offset, without, x, y))
++            continue;
++         ++failing;
++      }
++   }
++   return failing;
++}
++
++static void report_difference(const char *domain, const uint8_t *without,
++                              const uint8_t *with)
++{
++   uint32_t max_difference = 0;
++   uint64_t sum_without = 0;
++   uint64_t sum_with = 0;
++   uint32_t covered_without = 0;
++   uint32_t covered_with = 0;
++   for (size_t pixel = 0; pixel < size_t(kExtent) * kExtent; ++pixel) {
++      for (uint32_t c = 0; c < 3; ++c) {
++         const int a = without[pixel * 4 + c];
++         const int b = with[pixel * 4 + c];
++         max_difference = std::max(max_difference, uint32_t(std::abs(a - b)));
++         sum_without += uint64_t(a);
++         sum_with += uint64_t(b);
++      }
++      if (without[pixel * 4] || without[pixel * 4 + 1] || without[pixel * 4 + 2])
++         ++covered_without;
++      if (with[pixel * 4] || with[pixel * 4 + 1] || with[pixel * 4 + 2])
++         ++covered_with;
++   }
++   std::printf("%s: max channel difference %u, covered %u without / %u with, "
++               "channel sums %llu without / %llu with\n",
++               domain, max_difference, covered_without, covered_with,
++               (unsigned long long)sum_without, (unsigned long long)sum_with);
++
++   /* A coarse map keeps a structural difference (seams, missing rows) legible
++    * in the test log without shipping image data. */
++   for (uint32_t block_y = 0; block_y < kExtent; block_y += 8) {
++      char row[kExtent / 8 + 1];
++      uint32_t column = 0;
++      for (uint32_t block_x = 0; block_x < kExtent; block_x += 8, ++column) {
++         int worst = 0;
++         for (uint32_t y = block_y; y < block_y + 8; ++y) {
++            for (uint32_t x = block_x; x < block_x + 8; ++x) {
++               const size_t offset = (size_t(y) * kExtent + x) * 4;
++               for (uint32_t c = 0; c < 3; ++c) {
++                  worst = std::max(worst, std::abs(int(without[offset + c]) -
++                                                   int(with[offset + c])));
++               }
++            }
++         }
++         row[column] = worst == 0 ? '.' : worst <= 8 ? '-' : worst <= 32 ? '+' : '#';
++      }
++      row[column] = '\0';
++      std::printf("  %s\n", row);
++   }
++}
++
++int main(int argc, char **argv)
++{
++   std::setvbuf(stdout, nullptr, _IONBF, 0);
++   const char *only = argc > 1 ? argv[1] : nullptr;
++   const float tess_level = argc > 2 ? float(std::atof(argv[2])) : 14.0f;
++   const float outer0 = argc > 3 ? float(std::atof(argv[3])) : 0.0f;
++   const float specialization_data[2] = {tess_level, outer0};
++
++   VkInstance instance = VK_NULL_HANDLE;
++   LOAD_I(vkCreateInstance);
++   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++   app.pApplicationName = "tess-passthrough-geometry";
++   app.apiVersion = VK_API_VERSION_1_3;
++   VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++   instance_info.pApplicationInfo = &app;
++   auto result = vkCreateInstance(&instance_info, nullptr, &instance);
++   require(result == VK_SUCCESS, "create instance", result);
++   LOAD_I(vkDestroyInstance);
++   LOAD_I(vkEnumeratePhysicalDevices);
++   LOAD_I(vkGetPhysicalDeviceQueueFamilyProperties);
++   LOAD_I(vkGetPhysicalDeviceMemoryProperties);
++   LOAD_I(vkCreateDevice);
++   LOAD_I(vkGetDeviceProcAddr);
++   uint32_t physical_count = 0;
++   result = vkEnumeratePhysicalDevices(instance, &physical_count, nullptr);
++   require(result == VK_SUCCESS && physical_count, "physical device count",
++           result);
++   std::vector<VkPhysicalDevice> physicals(physical_count);
++   result = vkEnumeratePhysicalDevices(instance, &physical_count,
++                                       physicals.data());
++   require(result == VK_SUCCESS, "physical devices", result);
++
++   uint32_t failures = 0;
++   for (VkPhysicalDevice physical : physicals) {
++      uint32_t queue_count = 0;
++      vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, nullptr);
++      std::vector<VkQueueFamilyProperties> queues(queue_count);
++      vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count,
++                                               queues.data());
++      uint32_t queue = 0;
++      while (queue < queue_count &&
++             !(queues[queue].queueFlags & VK_QUEUE_GRAPHICS_BIT))
++         ++queue;
++      require(queue < queue_count, "graphics queue");
++      float priority = 1.0f;
++      VkDeviceQueueCreateInfo queue_info{
++         VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++      queue_info.queueFamilyIndex = queue;
++      queue_info.queueCount = 1;
++      queue_info.pQueuePriorities = &priority;
++      VkPhysicalDeviceProvokingVertexFeaturesEXT provoking{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
++      provoking.provokingVertexLast = VK_TRUE;
++      VkPhysicalDeviceVulkan13Features features13{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++      features13.dynamicRendering = VK_TRUE;
++      features13.pNext = &provoking;
++      VkPhysicalDeviceFeatures features{};
++      features.geometryShader = VK_TRUE;
++      features.tessellationShader = VK_TRUE;
++      const char *const extensions[] = {VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME};
++      VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++      device_info.pNext = &features13;
++      device_info.queueCreateInfoCount = 1;
++      device_info.pQueueCreateInfos = &queue_info;
++      device_info.pEnabledFeatures = &features;
++      device_info.enabledExtensionCount = 1;
++      device_info.ppEnabledExtensionNames = extensions;
++      VkDevice device = VK_NULL_HANDLE;
++      result = vkCreateDevice(physical, &device_info, nullptr, &device);
++      require(result == VK_SUCCESS, "create device", result);
++      LOAD_D(vkDestroyDevice);
++      LOAD_D(vkCreateShaderModule);
++      LOAD_D(vkDestroyShaderModule);
++      LOAD_D(vkCreatePipelineLayout);
++      LOAD_D(vkDestroyPipelineLayout);
++      LOAD_D(vkCreateGraphicsPipelines);
++      LOAD_D(vkDestroyPipeline);
++      LOAD_D(vkCreateCommandPool);
++      LOAD_D(vkDestroyCommandPool);
++      LOAD_D(vkAllocateCommandBuffers);
++      LOAD_D(vkBeginCommandBuffer);
++      LOAD_D(vkEndCommandBuffer);
++      LOAD_D(vkCmdBeginRendering);
++      LOAD_D(vkCmdEndRendering);
++      LOAD_D(vkCmdBindPipeline);
++      LOAD_D(vkCmdBindVertexBuffers);
++      LOAD_D(vkCmdDraw);
++      LOAD_D(vkGetDeviceQueue);
++      LOAD_D(vkQueueSubmit);
++      LOAD_D(vkCreateFence);
++      LOAD_D(vkDestroyFence);
++      LOAD_D(vkWaitForFences);
++      LOAD_D(vkCreateImage);
++      LOAD_D(vkDestroyImage);
++      LOAD_D(vkCreateImageView);
++      LOAD_D(vkDestroyImageView);
++      LOAD_D(vkGetImageMemoryRequirements);
++      LOAD_D(vkCreateBuffer);
++      LOAD_D(vkDestroyBuffer);
++      LOAD_D(vkGetBufferMemoryRequirements);
++      LOAD_D(vkAllocateMemory);
++      LOAD_D(vkFreeMemory);
++      LOAD_D(vkBindImageMemory);
++      LOAD_D(vkBindBufferMemory);
++      LOAD_D(vkMapMemory);
++      LOAD_D(vkCmdPipelineBarrier);
++      LOAD_D(vkCmdCopyImageToBuffer);
++      VkQueue device_queue = VK_NULL_HANDLE;
++      vkGetDeviceQueue(device, queue, 0, &device_queue);
++
++      VkPhysicalDeviceMemoryProperties memory_properties{};
++      vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
++      auto pick_memory = [&](uint32_t bits, VkMemoryPropertyFlags flags) {
++         uint32_t type = 0;
++         while (type < memory_properties.memoryTypeCount &&
++                (!(bits & (1u << type)) ||
++                 (memory_properties.memoryTypes[type].propertyFlags & flags) !=
++                    flags))
++            ++type;
++         require(type < memory_properties.memoryTypeCount, "memory type");
++         return type;
++      };
++
++      VkImage images[kPasses] = {};
++      VkImageView views[kPasses] = {};
++      VkDeviceMemory image_memory[kPasses] = {};
++      VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++      image_info.imageType = VK_IMAGE_TYPE_2D;
++      image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
++      image_info.extent = {kExtent, kExtent, 1};
++      image_info.mipLevels = 1;
++      image_info.arrayLayers = 1;
++      image_info.samples = VK_SAMPLE_COUNT_1_BIT;
++      image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
++      image_info.usage =
++         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++      for (uint32_t i = 0; i < kPasses; ++i) {
++         result = vkCreateImage(device, &image_info, nullptr, &images[i]);
++         require(result == VK_SUCCESS, "create image", result);
++         VkMemoryRequirements requirements{};
++         vkGetImageMemoryRequirements(device, images[i], &requirements);
++         VkMemoryAllocateInfo memory_info{
++            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++         memory_info.allocationSize = requirements.size;
++         memory_info.memoryTypeIndex = pick_memory(requirements.memoryTypeBits, 0);
++         result =
++            vkAllocateMemory(device, &memory_info, nullptr, &image_memory[i]);
++         require(result == VK_SUCCESS, "allocate image", result);
++         result = vkBindImageMemory(device, images[i], image_memory[i], 0);
++         require(result == VK_SUCCESS, "bind image", result);
++         VkImageViewCreateInfo view_info{
++            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++         view_info.image = images[i];
++         view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
++         view_info.format = image_info.format;
++         view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++         result = vkCreateImageView(device, &view_info, nullptr, &views[i]);
++         require(result == VK_SUCCESS, "create view", result);
++      }
++
++      const float patch[4][4] = {
++         {-0.9f, -0.9f, 0.0f, 1.0f},
++         {-0.9f, 0.9f, 0.0f, 1.0f},
++         {0.9f, -0.9f, 0.0f, 1.0f},
++         {0.9f, 0.9f, 0.0f, 1.0f},
++      };
++      VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++      buffer_info.size = sizeof(patch);
++      buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
++      VkBuffer vertex_buffer = VK_NULL_HANDLE;
++      result = vkCreateBuffer(device, &buffer_info, nullptr, &vertex_buffer);
++      require(result == VK_SUCCESS, "create vertex buffer", result);
++      VkMemoryRequirements vertex_requirements{};
++      vkGetBufferMemoryRequirements(device, vertex_buffer, &vertex_requirements);
++      VkMemoryAllocateInfo vertex_memory_info{
++         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++      vertex_memory_info.allocationSize = vertex_requirements.size;
++      vertex_memory_info.memoryTypeIndex =
++         pick_memory(vertex_requirements.memoryTypeBits,
++                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++      VkDeviceMemory vertex_memory = VK_NULL_HANDLE;
++      result =
++         vkAllocateMemory(device, &vertex_memory_info, nullptr, &vertex_memory);
++      require(result == VK_SUCCESS, "allocate vertex memory", result);
++      result = vkBindBufferMemory(device, vertex_buffer, vertex_memory, 0);
++      require(result == VK_SUCCESS, "bind vertex buffer", result);
++      void *vertex_data = nullptr;
++      result =
++         vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &vertex_data);
++      require(result == VK_SUCCESS, "map vertex buffer", result);
++      std::memcpy(vertex_data, patch, sizeof(patch));
++
++      const VkDeviceSize slice = VkDeviceSize(kExtent) * kExtent * 4;
++      VkBufferCreateInfo readback_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++      readback_info.size = slice * kPasses;
++      readback_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      VkBuffer readback = VK_NULL_HANDLE;
++      result = vkCreateBuffer(device, &readback_info, nullptr, &readback);
++      require(result == VK_SUCCESS, "create readback buffer", result);
++      VkMemoryRequirements readback_requirements{};
++      vkGetBufferMemoryRequirements(device, readback, &readback_requirements);
++      VkMemoryAllocateInfo readback_memory_info{
++         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++      readback_memory_info.allocationSize = readback_requirements.size;
++      readback_memory_info.memoryTypeIndex =
++         pick_memory(readback_requirements.memoryTypeBits,
++                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++      VkDeviceMemory readback_memory = VK_NULL_HANDLE;
++      result = vkAllocateMemory(device, &readback_memory_info, nullptr,
++                                &readback_memory);
++      require(result == VK_SUCCESS, "allocate readback memory", result);
++      result = vkBindBufferMemory(device, readback, readback_memory, 0);
++      require(result == VK_SUCCESS, "bind readback buffer", result);
++      void *readback_data = nullptr;
++      result = vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0,
++                           &readback_data);
++      require(result == VK_SUCCESS, "map readback buffer", result);
++
++      VkPipelineLayoutCreateInfo layout_info{
++         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++      VkPipelineLayout layout = VK_NULL_HANDLE;
++      result = vkCreatePipelineLayout(device, &layout_info, nullptr, &layout);
++      require(result == VK_SUCCESS, "create layout", result);
++
++      VkCommandPoolCreateInfo pool_info{
++         VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++      pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++      pool_info.queueFamilyIndex = queue;
++      VkCommandPool pool = VK_NULL_HANDLE;
++      result = vkCreateCommandPool(device, &pool_info, nullptr, &pool);
++      require(result == VK_SUCCESS, "create command pool", result);
++      VkCommandBufferAllocateInfo allocate{
++         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++      allocate.commandPool = pool;
++      allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++      allocate.commandBufferCount = 1;
++      VkCommandBuffer command = VK_NULL_HANDLE;
++      result = vkAllocateCommandBuffers(device, &allocate, &command);
++      require(result == VK_SUCCESS, "allocate command", result);
++
++      for (const Domain &domain : kDomains) {
++         if (only && std::strcmp(only, domain.name) != 0)
++            continue;
++
++         VkShaderModule modules[5] = {};
++         const uint32_t *sources[5] = {vertex_spirv, control_spirv,
++                                       domain.evaluation, domain.geometry,
++                                       fragment_spirv};
++         const size_t sizes[5] = {sizeof(vertex_spirv), sizeof(control_spirv),
++                                  domain.evaluation_size, domain.geometry_size,
++                                  sizeof(fragment_spirv)};
++         const VkShaderStageFlagBits stages[5] = {
++            VK_SHADER_STAGE_VERTEX_BIT,
++            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
++            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
++            VK_SHADER_STAGE_GEOMETRY_BIT,
++            VK_SHADER_STAGE_FRAGMENT_BIT,
++         };
++         VkPipelineShaderStageCreateInfo stage_infos[5]{};
++         for (unsigned i = 0; i < 5; ++i) {
++            VkShaderModuleCreateInfo module_info{
++               VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++            module_info.codeSize = sizes[i];
++            module_info.pCode = sources[i];
++            result =
++               vkCreateShaderModule(device, &module_info, nullptr, &modules[i]);
++            require(result == VK_SUCCESS, "create module", result);
++            stage_infos[i].sType =
++               VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++            stage_infos[i].stage = stages[i];
++            stage_infos[i].module = modules[i];
++            stage_infos[i].pName = "main";
++         }
++         const VkSpecializationMapEntry entries[2] = {
++            {0, 0, sizeof(float)}, {1, sizeof(float), sizeof(float)}};
++         VkSpecializationInfo specialization{};
++         specialization.mapEntryCount = 2;
++         specialization.pMapEntries = entries;
++         specialization.dataSize = sizeof(specialization_data);
++         specialization.pData = specialization_data;
++         stage_infos[1].pSpecializationInfo = &specialization;
++         const VkPipelineShaderStageCreateInfo without_geometry[4] = {
++            stage_infos[0], stage_infos[1], stage_infos[2], stage_infos[4]};
++
++         const VkVertexInputBindingDescription binding{
++            0, sizeof(float) * 4, VK_VERTEX_INPUT_RATE_VERTEX};
++         const VkVertexInputAttributeDescription attribute{
++            0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
++         VkPipelineVertexInputStateCreateInfo vi{
++            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++         vi.vertexBindingDescriptionCount = 1;
++         vi.pVertexBindingDescriptions = &binding;
++         vi.vertexAttributeDescriptionCount = 1;
++         vi.pVertexAttributeDescriptions = &attribute;
++         VkPipelineInputAssemblyStateCreateInfo ia{
++            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
++         ia.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
++         /* OpenGL evaluates the domain from the lower left corner. */
++         VkPipelineTessellationDomainOriginStateCreateInfo origin{
++            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO};
++         origin.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
++         VkPipelineTessellationStateCreateInfo ts{
++            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
++         ts.pNext = &origin;
++         ts.patchControlPoints = domain.patch_vertices;
++         VkViewport viewport{0.0f, 0.0f, float(kExtent), float(kExtent),
++                             0.0f, 1.0f};
++         VkRect2D scissor{{0, 0}, {kExtent, kExtent}};
++         VkPipelineViewportStateCreateInfo vp{
++            VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
++         vp.viewportCount = 1;
++         vp.pViewports = &viewport;
++         vp.scissorCount = 1;
++         vp.pScissors = &scissor;
++         /* OpenGL's last-vertex convention is what Zink requests. */
++         VkPipelineRasterizationProvokingVertexStateCreateInfoEXT last_vertex{
++            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
++         last_vertex.provokingVertexMode =
++            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
++         VkPipelineRasterizationStateCreateInfo rs{
++            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
++         rs.pNext = &last_vertex;
++         rs.polygonMode = VK_POLYGON_MODE_FILL;
++         rs.cullMode = VK_CULL_MODE_NONE;
++         rs.lineWidth = 1.0f;
++         VkPipelineMultisampleStateCreateInfo ms{
++            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
++         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
++         /* Additive blending makes duplicated or dropped primitives visible. */
++         VkPipelineColorBlendAttachmentState blend_attachment{};
++         blend_attachment.blendEnable = VK_TRUE;
++         blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
++         blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
++         blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
++         blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
++         blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
++         blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
++         blend_attachment.colorWriteMask = 0xf;
++         VkPipelineColorBlendStateCreateInfo blend{
++            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
++         blend.attachmentCount = 1;
++         blend.pAttachments = &blend_attachment;
++         VkFormat color_format = image_info.format;
++         VkPipelineRenderingCreateInfo rendering{
++            VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
++         rendering.colorAttachmentCount = 1;
++         rendering.pColorAttachmentFormats = &color_format;
++
++         VkPipeline pipelines[kPasses] = {};
++         for (uint32_t i = 0; i < kPasses; ++i) {
++            VkGraphicsPipelineCreateInfo pipeline_info{
++               VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
++            pipeline_info.pNext = &rendering;
++            pipeline_info.stageCount = i ? 5 : 4;
++            pipeline_info.pStages = i ? stage_infos : without_geometry;
++            pipeline_info.pVertexInputState = &vi;
++            pipeline_info.pInputAssemblyState = &ia;
++            pipeline_info.pTessellationState = &ts;
++            pipeline_info.pViewportState = &vp;
++            pipeline_info.pRasterizationState = &rs;
++            pipeline_info.pMultisampleState = &ms;
++            pipeline_info.pColorBlendState = &blend;
++            pipeline_info.layout = layout;
++            result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
++                                               &pipeline_info, nullptr,
++                                               &pipelines[i]);
++            require(result == VK_SUCCESS, "create pipeline", result);
++         }
++
++         VkCommandBufferBeginInfo begin{
++            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++         result = vkBeginCommandBuffer(command, &begin);
++         require(result == VK_SUCCESS, "begin command", result);
++         for (uint32_t i = 0; i < kPasses; ++i) {
++            VkRenderingAttachmentInfo color{
++               VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
++            color.imageView = views[i];
++            color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++            color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++            color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++            color.clearValue.color.float32[3] = 1.0f;
++            VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};
++            render.renderArea = scissor;
++            render.layerCount = 1;
++            render.colorAttachmentCount = 1;
++            render.pColorAttachments = &color;
++            const VkDeviceSize offset = 0;
++            vkCmdBeginRendering(command, &render);
++            vkCmdBindVertexBuffers(command, 0, 1, &vertex_buffer, &offset);
++            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
++                              pipelines[i]);
++            vkCmdDraw(command, domain.patch_vertices, 1, 0, 0);
++            vkCmdEndRendering(command);
++
++            VkImageMemoryBarrier to_source{
++               VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++            to_source.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++            to_source.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++            to_source.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++            to_source.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++            to_source.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            to_source.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            to_source.image = images[i];
++            to_source.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++            vkCmdPipelineBarrier(command,
++                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
++                                 0, nullptr, 1, &to_source);
++            VkBufferImageCopy region{};
++            region.bufferOffset = slice * i;
++            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            region.imageExtent = {kExtent, kExtent, 1};
++            vkCmdCopyImageToBuffer(command, images[i],
++                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                   readback, 1, &region);
++         }
++         result = vkEndCommandBuffer(command);
++         require(result == VK_SUCCESS, "end command", result);
++
++         VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++         VkFence fence = VK_NULL_HANDLE;
++         result = vkCreateFence(device, &fence_info, nullptr, &fence);
++         require(result == VK_SUCCESS, "create fence", result);
++         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++         submit.commandBufferCount = 1;
++         submit.pCommandBuffers = &command;
++         result = vkQueueSubmit(device_queue, 1, &submit, fence);
++         require(result == VK_SUCCESS, "submit command", result);
++         result = vkWaitForFences(device, 1, &fence, VK_TRUE, 60000000000ull);
++         require(result == VK_SUCCESS, "tessellated draws retired", result);
++         vkDestroyFence(device, fence, nullptr);
++
++         const auto *pixels = static_cast<const uint8_t *>(readback_data);
++         const uint8_t *without = pixels;
++         const uint8_t *with = pixels + slice;
++         report_difference(domain.name, without, with);
++         if (const char *dump = std::getenv("KK_TESS_PASSTHROUGH_DUMP")) {
++            for (uint32_t i = 0; i < kPasses; ++i) {
++               char path[256];
++               std::snprintf(path, sizeof(path), "%s-%s-%s.ppm", dump,
++                             domain.name, i ? "with" : "without");
++               FILE *f = std::fopen(path, "wb");
++               std::fprintf(f, "P6\n%u %u\n255\n", kExtent, kExtent);
++               for (size_t pixel = 0; pixel < size_t(kExtent) * kExtent; ++pixel)
++                  std::fwrite(pixels + slice * i + pixel * 4, 1, 3, f);
++               std::fclose(f);
++            }
++         }
++         const uint32_t failing = compare_images(without, with, 8, 1);
++         std::printf("%s: %u pixels differ beyond the deviation window\n",
++                     domain.name, failing);
++         if (failing != 0)
++            ++failures;
++
++         for (uint32_t i = 0; i < kPasses; ++i)
++            vkDestroyPipeline(device, pipelines[i], nullptr);
++         for (VkShaderModule module : modules)
++            vkDestroyShaderModule(device, module, nullptr);
++      }
++
++      vkDestroyCommandPool(device, pool, nullptr);
++      vkDestroyPipelineLayout(device, layout, nullptr);
++      vkDestroyBuffer(device, vertex_buffer, nullptr);
++      vkFreeMemory(device, vertex_memory, nullptr);
++      vkDestroyBuffer(device, readback, nullptr);
++      vkFreeMemory(device, readback_memory, nullptr);
++      for (uint32_t i = 0; i < kPasses; ++i) {
++         vkDestroyImageView(device, views[i], nullptr);
++         vkDestroyImage(device, images[i], nullptr);
++         vkFreeMemory(device, image_memory[i], nullptr);
++      }
++      vkDestroyDevice(device, nullptr);
++   }
++   vkDestroyInstance(instance, nullptr);
++
++   require(failures == 0, "a passthrough geometry shader changed the image");
++   return 0;
++}

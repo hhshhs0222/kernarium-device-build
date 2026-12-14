@@ -1,0 +1,756 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Sun, 6 Sep 2026 03:21:00 +0900
+Subject: [PATCH] kosmickrisp: cover native point clipping against the view
+ volume
+
+Metal keeps a point whose centre leaves the view volume as long as the
+point's size still reaches the viewport. The conformance reference
+rasterizer discards a point only when its depth leaves the volume, and
+OpenGL requires the same rule, so applying the side planes to a point
+centre makes Zink's wide points vanish at a viewport edge. Lock the
+reported VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY and the
+rasterized result with a test that draws the eight large points of
+dEQP-VK.clipping.clip_volume.clipped.large_points through the hardware
+vertex stage and through a point-emitting geometry stage.
+---
+ src/kosmickrisp/vulkan/meson.build            |  14 +
+ .../tests/point_clip_shaders/generate.sh      |   7 +
+ .../tests/point_clip_shaders/points.frag      |   7 +
+ .../tests/point_clip_shaders/points.frag.h    |  20 +
+ .../tests/point_clip_shaders/points.geom      |  23 +
+ .../tests/point_clip_shaders/points.geom.h    |  57 +++
+ .../tests/point_clip_shaders/points.vert      |  15 +
+ .../tests/point_clip_shaders/points.vert.h    |  38 ++
+ .../vulkan/tests/test_point_clip_volume.cpp   | 481 ++++++++++++++++++
+ 9 files changed, 662 insertions(+)
+ create mode 100755 src/kosmickrisp/vulkan/tests/point_clip_shaders/generate.sh
+ create mode 100644 src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag
+ create mode 100644 src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom
+ create mode 100644 src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert
+ create mode 100644 src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/test_point_clip_volume.cpp
+
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 17ec38a8ef02cb07196c9af717675b75e425637d..ed974a512a1eb9c26984dbabd30099063effd321 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -330,6 +330,20 @@ if with_tests
+       env : ['MESA_SHADER_CACHE_DISABLE=true'],
+       timeout : 120,
+     )
++    test(
++      'kosmickrisp_point_clip_volume',
++      executable(
++        'test_kosmickrisp_point_clip_volume',
++        files('tests/test_point_clip_volume.cpp'),
++        include_directories : kk_test_include_directories,
++        dependencies : [idep_vulkan_runtime_headers],
++        link_with : libvulkan_kosmickrisp,
++        override_options : ['cpp_std=c++20'],
++      ),
++      suite : ['kosmickrisp'],
++      env : ['MESA_SHADER_CACHE_DISABLE=true'],
++      timeout : 120,
++    )
+     test(
+       'kosmickrisp_blend_pipeline_key',
+       executable(
+diff --git a/src/kosmickrisp/vulkan/tests/point_clip_shaders/generate.sh b/src/kosmickrisp/vulkan/tests/point_clip_shaders/generate.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..ce3afbe64c92a92e28f12a3a69dff31ae774f302
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/point_clip_shaders/generate.sh
+@@ -0,0 +1,7 @@
++#!/bin/sh
++# SPDX-License-Identifier: MIT
++set -eu
++cd -- "$(dirname -- "$0")"
++for shader in points.vert points.geom points.frag; do
++   glslc -O --target-env=vulkan1.3 -mfmt=c "$shader" -o "$shader.h"
++done
+diff --git a/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag
+new file mode 100644
+index 0000000000000000000000000000000000000000..80f7f93a2006ecaca67a8851031bbbea40efeef1
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag
+@@ -0,0 +1,7 @@
++#version 460
++/* SPDX-License-Identifier: MIT */
++layout (location=0) out vec4 outColor;
++layout (location=0) in vec4 inColor;
++void main (void) {
++    outColor = inColor;
++}
+diff --git a/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag.h b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..50544d69c37b4e3889a931f38533262b813a6160
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.frag.h
+@@ -0,0 +1,20 @@
++{0x07230203,0x00010600,0x000d000b,0x0000000d,
++0x00000000,0x00020011,0x00000001,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x0007000f,0x00000004,0x00000004,0x6e69616d,
++0x00000000,0x00000009,0x0000000b,0x00030010,
++0x00000004,0x00000007,0x00040047,0x00000009,
++0x0000001e,0x00000000,0x00040047,0x0000000b,
++0x0000001e,0x00000000,0x00020013,0x00000002,
++0x00030021,0x00000003,0x00000002,0x00030016,
++0x00000006,0x00000020,0x00040017,0x00000007,
++0x00000006,0x00000004,0x00040020,0x00000008,
++0x00000003,0x00000007,0x0004003b,0x00000008,
++0x00000009,0x00000003,0x00040020,0x0000000a,
++0x00000001,0x00000007,0x0004003b,0x0000000a,
++0x0000000b,0x00000001,0x00050036,0x00000002,
++0x00000004,0x00000000,0x00000003,0x000200f8,
++0x00000005,0x0004003d,0x00000007,0x0000000c,
++0x0000000b,0x0003003e,0x00000009,0x0000000c,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef84c776ae12db487fc343b660d0c07af1641dd6
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom
+@@ -0,0 +1,23 @@
++#version 460
++/* SPDX-License-Identifier: MIT */
++layout(points) in;
++layout(points, max_vertices=1) out;
++in gl_PerVertex
++{
++    vec4 gl_Position;
++    float gl_PointSize;
++} gl_in[1];
++out gl_PerVertex
++{
++    vec4 gl_Position;
++    float gl_PointSize;
++};
++layout (location=0) in vec4 inColor[1];
++layout (location=0) out vec4 outColor;
++void main (void) {
++    gl_Position = gl_in[0].gl_Position;
++    gl_PointSize = gl_in[0].gl_PointSize;
++    outColor = inColor[0];
++    EmitVertex();
++    EndPrimitive();
++}
+diff --git a/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom.h b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3da54e8d61195816d8c2feed97704c8abec0d1a8
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.geom.h
+@@ -0,0 +1,57 @@
++{0x07230203,0x00010600,0x000d000b,0x00000024,
++0x00000000,0x00020011,0x00000002,0x00020011,
++0x00000018,0x0006000b,0x00000001,0x4c534c47,
++0x6474732e,0x3035342e,0x00000000,0x0003000e,
++0x00000000,0x00000001,0x0009000f,0x00000003,
++0x00000004,0x6e69616d,0x00000000,0x0000000a,
++0x00000012,0x0000001e,0x00000021,0x00030010,
++0x00000004,0x00000013,0x00040010,0x00000004,
++0x00000000,0x00000001,0x00030010,0x00000004,
++0x0000001b,0x00040010,0x00000004,0x0000001a,
++0x00000001,0x00030047,0x00000008,0x00000002,
++0x00050048,0x00000008,0x00000000,0x0000000b,
++0x00000000,0x00050048,0x00000008,0x00000001,
++0x0000000b,0x00000001,0x00030047,0x0000000d,
++0x00000002,0x00050048,0x0000000d,0x00000000,
++0x0000000b,0x00000000,0x00050048,0x0000000d,
++0x00000001,0x0000000b,0x00000001,0x00040047,
++0x0000001e,0x0000001e,0x00000000,0x00040047,
++0x00000021,0x0000001e,0x00000000,0x00020013,
++0x00000002,0x00030021,0x00000003,0x00000002,
++0x00030016,0x00000006,0x00000020,0x00040017,
++0x00000007,0x00000006,0x00000004,0x0004001e,
++0x00000008,0x00000007,0x00000006,0x00040020,
++0x00000009,0x00000003,0x00000008,0x0004003b,
++0x00000009,0x0000000a,0x00000003,0x00040015,
++0x0000000b,0x00000020,0x00000001,0x0004002b,
++0x0000000b,0x0000000c,0x00000000,0x0004001e,
++0x0000000d,0x00000007,0x00000006,0x00040015,
++0x0000000e,0x00000020,0x00000000,0x0004002b,
++0x0000000e,0x0000000f,0x00000001,0x0004001c,
++0x00000010,0x0000000d,0x0000000f,0x00040020,
++0x00000011,0x00000001,0x00000010,0x0004003b,
++0x00000011,0x00000012,0x00000001,0x00040020,
++0x00000013,0x00000001,0x00000007,0x00040020,
++0x00000016,0x00000003,0x00000007,0x0004002b,
++0x0000000b,0x00000018,0x00000001,0x00040020,
++0x00000019,0x00000001,0x00000006,0x00040020,
++0x0000001c,0x00000003,0x00000006,0x0004003b,
++0x00000016,0x0000001e,0x00000003,0x0004001c,
++0x0000001f,0x00000007,0x0000000f,0x00040020,
++0x00000020,0x00000001,0x0000001f,0x0004003b,
++0x00000020,0x00000021,0x00000001,0x00050036,
++0x00000002,0x00000004,0x00000000,0x00000003,
++0x000200f8,0x00000005,0x00060041,0x00000013,
++0x00000014,0x00000012,0x0000000c,0x0000000c,
++0x0004003d,0x00000007,0x00000015,0x00000014,
++0x00050041,0x00000016,0x00000017,0x0000000a,
++0x0000000c,0x0003003e,0x00000017,0x00000015,
++0x00060041,0x00000019,0x0000001a,0x00000012,
++0x0000000c,0x00000018,0x0004003d,0x00000006,
++0x0000001b,0x0000001a,0x00050041,0x0000001c,
++0x0000001d,0x0000000a,0x00000018,0x0003003e,
++0x0000001d,0x0000001b,0x00050041,0x00000013,
++0x00000022,0x00000021,0x0000000c,0x0004003d,
++0x00000007,0x00000023,0x00000022,0x0003003e,
++0x0000001e,0x00000023,0x000100da,0x000100db,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dc14ac1386d47644eb9fe397d2b169248bbc6d2
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert
+@@ -0,0 +1,15 @@
++#version 460
++/* SPDX-License-Identifier: MIT */
++layout (location=0) in vec4 inPos;
++layout (location=1) in vec4 inColor;
++layout (location=0) out vec4 outColor;
++out gl_PerVertex
++{
++    vec4 gl_Position;
++    float gl_PointSize;
++};
++void main (void) {
++    gl_Position = inPos;
++    gl_PointSize = 12.0;
++    outColor = inColor;
++}
+diff --git a/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert.h b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc8b0828b9e6091ec4a72258acf7f3e610739ca8
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/point_clip_shaders/points.vert.h
+@@ -0,0 +1,38 @@
++{0x07230203,0x00010600,0x000d000b,0x00000019,
++0x00000000,0x00020011,0x00000001,0x0006000b,
++0x00000001,0x4c534c47,0x6474732e,0x3035342e,
++0x00000000,0x0003000e,0x00000000,0x00000001,
++0x0009000f,0x00000000,0x00000004,0x6e69616d,
++0x00000000,0x0000000a,0x0000000e,0x00000016,
++0x00000017,0x00030047,0x00000008,0x00000002,
++0x00050048,0x00000008,0x00000000,0x0000000b,
++0x00000000,0x00050048,0x00000008,0x00000001,
++0x0000000b,0x00000001,0x00040047,0x0000000e,
++0x0000001e,0x00000000,0x00040047,0x00000016,
++0x0000001e,0x00000000,0x00040047,0x00000017,
++0x0000001e,0x00000001,0x00020013,0x00000002,
++0x00030021,0x00000003,0x00000002,0x00030016,
++0x00000006,0x00000020,0x00040017,0x00000007,
++0x00000006,0x00000004,0x0004001e,0x00000008,
++0x00000007,0x00000006,0x00040020,0x00000009,
++0x00000003,0x00000008,0x0004003b,0x00000009,
++0x0000000a,0x00000003,0x00040015,0x0000000b,
++0x00000020,0x00000001,0x0004002b,0x0000000b,
++0x0000000c,0x00000000,0x00040020,0x0000000d,
++0x00000001,0x00000007,0x0004003b,0x0000000d,
++0x0000000e,0x00000001,0x00040020,0x00000010,
++0x00000003,0x00000007,0x0004002b,0x0000000b,
++0x00000012,0x00000001,0x0004002b,0x00000006,
++0x00000013,0x41400000,0x00040020,0x00000014,
++0x00000003,0x00000006,0x0004003b,0x00000010,
++0x00000016,0x00000003,0x0004003b,0x0000000d,
++0x00000017,0x00000001,0x00050036,0x00000002,
++0x00000004,0x00000000,0x00000003,0x000200f8,
++0x00000005,0x0004003d,0x00000007,0x0000000f,
++0x0000000e,0x00050041,0x00000010,0x00000011,
++0x0000000a,0x0000000c,0x0003003e,0x00000011,
++0x0000000f,0x00050041,0x00000014,0x00000015,
++0x0000000a,0x00000012,0x0003003e,0x00000015,
++0x00000013,0x0004003d,0x00000007,0x00000018,
++0x00000017,0x0003003e,0x00000016,0x00000018,
++0x000100fd,0x00010038}
+diff --git a/src/kosmickrisp/vulkan/tests/test_point_clip_volume.cpp b/src/kosmickrisp/vulkan/tests/test_point_clip_volume.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..59503ec8943d2b4ce89920676fd1f76de9da605c
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/test_point_clip_volume.cpp
+@@ -0,0 +1,481 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#define VK_NO_PROTOTYPES
++#include <vulkan/vulkan.h>
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char *);
++
++static void require(bool ok, const char *operation, VkResult value = VK_SUCCESS)
++{
++   if (!ok) {
++      std::fprintf(stderr, "%s: %d\n", operation, value);
++      std::exit(1);
++   }
++}
++
++template <typename T> static T load(VkInstance instance, const char *name)
++{
++   auto function = reinterpret_cast<T>(vkGetInstanceProcAddr(instance, name));
++   require(function != nullptr, name);
++   return function;
++}
++
++#define LOAD_I(name) auto name = load<PFN_##name>(instance, #name)
++#define LOAD_D(name)                                                             \
++   auto name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
++   require(name != nullptr, #name)
++
++static const uint32_t vertex_spirv[] =
++#include "point_clip_shaders/points.vert.h"
++;
++static const uint32_t geometry_spirv[] =
++#include "point_clip_shaders/points.geom.h"
++;
++static const uint32_t fragment_spirv[] =
++#include "point_clip_shaders/points.frag.h"
++;
++
++struct Vertex {
++   float position[4];
++   float color[4];
++};
++
++int main()
++{
++   std::setvbuf(stdout, nullptr, _IONBF, 0);
++   VkInstance instance = VK_NULL_HANDLE;
++   LOAD_I(vkCreateInstance);
++   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++   app.pApplicationName = "point-clip-volume";
++   app.apiVersion = VK_API_VERSION_1_3;
++   VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++   instance_info.pApplicationInfo = &app;
++   auto result = vkCreateInstance(&instance_info, nullptr, &instance);
++   require(result == VK_SUCCESS, "create instance", result);
++   LOAD_I(vkDestroyInstance);
++   LOAD_I(vkEnumeratePhysicalDevices);
++   LOAD_I(vkGetPhysicalDeviceQueueFamilyProperties);
++   LOAD_I(vkGetPhysicalDeviceMemoryProperties);
++   LOAD_I(vkGetPhysicalDeviceProperties2);
++   LOAD_I(vkCreateDevice);
++   LOAD_I(vkGetDeviceProcAddr);
++   uint32_t physical_count = 0;
++   result = vkEnumeratePhysicalDevices(instance, &physical_count, nullptr);
++   require(result == VK_SUCCESS && physical_count, "physical device count", result);
++   std::vector<VkPhysicalDevice> physicals(physical_count);
++   result = vkEnumeratePhysicalDevices(instance, &physical_count, physicals.data());
++   require(result == VK_SUCCESS, "physical devices", result);
++
++   for (VkPhysicalDevice physical : physicals) {
++      /* A point whose centre leaves the view volume must still cover the
++       * fragments its size reaches, exactly as the conformance reference
++       * rasterizer and OpenGL require.  Report that contract so an
++       * application which asks can rely on it. */
++      VkPhysicalDevicePointClippingProperties clipping{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES};
++      VkPhysicalDeviceProperties2 properties{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
++      properties.pNext = &clipping;
++      vkGetPhysicalDeviceProperties2(physical, &properties);
++      require(clipping.pointClippingBehavior ==
++                 VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
++              "point clipping behaviour",
++              VkResult(clipping.pointClippingBehavior));
++
++      uint32_t queue_count = 0;
++      vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, nullptr);
++      std::vector<VkQueueFamilyProperties> queues(queue_count);
++      vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, queues.data());
++      uint32_t queue = 0;
++      while (queue < queue_count && !(queues[queue].queueFlags & VK_QUEUE_GRAPHICS_BIT))
++         ++queue;
++      require(queue < queue_count, "graphics queue");
++      float priority = 1.0f;
++      VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++      queue_info.queueFamilyIndex = queue;
++      queue_info.queueCount = 1;
++      queue_info.pQueuePriorities = &priority;
++      VkPhysicalDeviceVulkan13Features features13{
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++      features13.dynamicRendering = VK_TRUE;
++      VkPhysicalDeviceFeatures features{};
++      features.geometryShader = VK_TRUE;
++      features.largePoints = VK_TRUE;
++      features.shaderTessellationAndGeometryPointSize = VK_TRUE;
++      VkDeviceCreateInfo device_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
++      device_info.pNext = &features13;
++      device_info.queueCreateInfoCount = 1;
++      device_info.pQueueCreateInfos = &queue_info;
++      device_info.pEnabledFeatures = &features;
++      VkDevice device = VK_NULL_HANDLE;
++      result = vkCreateDevice(physical, &device_info, nullptr, &device);
++      require(result == VK_SUCCESS, "create device", result);
++      LOAD_D(vkDestroyDevice);
++      LOAD_D(vkCreateShaderModule);
++      LOAD_D(vkDestroyShaderModule);
++      LOAD_D(vkCreatePipelineLayout);
++      LOAD_D(vkDestroyPipelineLayout);
++      LOAD_D(vkCreateGraphicsPipelines);
++      LOAD_D(vkDestroyPipeline);
++      LOAD_D(vkCreateCommandPool);
++      LOAD_D(vkDestroyCommandPool);
++      LOAD_D(vkAllocateCommandBuffers);
++      LOAD_D(vkBeginCommandBuffer);
++      LOAD_D(vkEndCommandBuffer);
++      LOAD_D(vkCmdBeginRendering);
++      LOAD_D(vkCmdEndRendering);
++      LOAD_D(vkCmdBindPipeline);
++      LOAD_D(vkCmdBindVertexBuffers);
++      LOAD_D(vkCmdDraw);
++      LOAD_D(vkGetDeviceQueue);
++      LOAD_D(vkQueueSubmit);
++      LOAD_D(vkCreateFence);
++      LOAD_D(vkDestroyFence);
++      LOAD_D(vkWaitForFences);
++      LOAD_D(vkCreateImage);
++      LOAD_D(vkDestroyImage);
++      LOAD_D(vkCreateImageView);
++      LOAD_D(vkDestroyImageView);
++      LOAD_D(vkGetImageMemoryRequirements);
++      LOAD_D(vkCreateBuffer);
++      LOAD_D(vkDestroyBuffer);
++      LOAD_D(vkGetBufferMemoryRequirements);
++      LOAD_D(vkAllocateMemory);
++      LOAD_D(vkFreeMemory);
++      LOAD_D(vkBindImageMemory);
++      LOAD_D(vkBindBufferMemory);
++      LOAD_D(vkMapMemory);
++      LOAD_D(vkCmdPipelineBarrier);
++      LOAD_D(vkCmdCopyImageToBuffer);
++      VkQueue device_queue = VK_NULL_HANDLE;
++      vkGetDeviceQueue(device, queue, 0, &device_queue);
++
++      VkPhysicalDeviceMemoryProperties memory_properties{};
++      vkGetPhysicalDeviceMemoryProperties(physical, &memory_properties);
++      auto pick_memory = [&](uint32_t bits, VkMemoryPropertyFlags flags) {
++         uint32_t type = 0;
++         while (type < memory_properties.memoryTypeCount &&
++                (!(bits & (1u << type)) ||
++                 (memory_properties.memoryTypes[type].propertyFlags & flags) != flags))
++            ++type;
++         require(type < memory_properties.memoryTypeCount, "memory type");
++         return type;
++      };
++
++      /* One attachment per rendered stage configuration. */
++      constexpr uint32_t extent = 16;
++      constexpr uint32_t iterations = 2;
++      VkImage images[iterations] = {};
++      VkImageView views[iterations] = {};
++      VkDeviceMemory image_memory[iterations] = {};
++      VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++      image_info.imageType = VK_IMAGE_TYPE_2D;
++      image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
++      image_info.extent = {extent, extent, 1};
++      image_info.mipLevels = 1;
++      image_info.arrayLayers = 1;
++      image_info.samples = VK_SAMPLE_COUNT_1_BIT;
++      image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
++      image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++      for (uint32_t i = 0; i < iterations; ++i) {
++         result = vkCreateImage(device, &image_info, nullptr, &images[i]);
++         require(result == VK_SUCCESS, "create image", result);
++         VkMemoryRequirements requirements{};
++         vkGetImageMemoryRequirements(device, images[i], &requirements);
++         VkMemoryAllocateInfo memory_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++         memory_info.allocationSize = requirements.size;
++         memory_info.memoryTypeIndex = pick_memory(requirements.memoryTypeBits, 0);
++         result = vkAllocateMemory(device, &memory_info, nullptr, &image_memory[i]);
++         require(result == VK_SUCCESS, "allocate image", result);
++         result = vkBindImageMemory(device, images[i], image_memory[i], 0);
++         require(result == VK_SUCCESS, "bind image", result);
++         VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++         view_info.image = images[i];
++         view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
++         view_info.format = image_info.format;
++         view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++         result = vkCreateImageView(device, &view_info, nullptr, &views[i]);
++         require(result == VK_SUCCESS, "create view", result);
++      }
++
++      /* Eight large points whose centres sit just outside every side plane,
++       * matching dEQP-VK.clipping.clip_volume.clipped.large_points. */
++      constexpr float p = 1.1f;
++      const float centers[8][2] = {{-p, -p}, {-p, p}, {p, p},  {p, -p},
++                                   {0, -p},  {p, 0},  {0, p},  {-p, 0}};
++      std::vector<Vertex> vertices;
++      for (uint32_t i = 0; i < 8; ++i) {
++         Vertex vertex{};
++         vertex.position[0] = centers[i][0];
++         vertex.position[1] = centers[i][1];
++         vertex.position[2] = 0.5f;
++         vertex.position[3] = 1.0f;
++         vertex.color[0] = 1.0f;
++         vertex.color[1] = float(i + 1) / 16.0f;
++         vertex.color[2] = 0.0f;
++         vertex.color[3] = 1.0f;
++         vertices.push_back(vertex);
++      }
++      const VkDeviceSize vertex_size = vertices.size() * sizeof(Vertex);
++      VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++      buffer_info.size = vertex_size;
++      buffer_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
++      VkBuffer vertex_buffer = VK_NULL_HANDLE;
++      result = vkCreateBuffer(device, &buffer_info, nullptr, &vertex_buffer);
++      require(result == VK_SUCCESS, "create vertex buffer", result);
++      VkMemoryRequirements vertex_requirements{};
++      vkGetBufferMemoryRequirements(device, vertex_buffer, &vertex_requirements);
++      VkMemoryAllocateInfo vertex_memory_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++      vertex_memory_info.allocationSize = vertex_requirements.size;
++      vertex_memory_info.memoryTypeIndex =
++         pick_memory(vertex_requirements.memoryTypeBits,
++                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++      VkDeviceMemory vertex_memory = VK_NULL_HANDLE;
++      result = vkAllocateMemory(device, &vertex_memory_info, nullptr, &vertex_memory);
++      require(result == VK_SUCCESS, "allocate vertex memory", result);
++      result = vkBindBufferMemory(device, vertex_buffer, vertex_memory, 0);
++      require(result == VK_SUCCESS, "bind vertex buffer", result);
++      void *vertex_data = nullptr;
++      result = vkMapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &vertex_data);
++      require(result == VK_SUCCESS, "map vertex buffer", result);
++      std::memcpy(vertex_data, vertices.data(), vertex_size);
++
++      const VkDeviceSize slice = VkDeviceSize(extent) * extent * 4;
++      VkBufferCreateInfo readback_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++      readback_info.size = slice * iterations;
++      readback_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      VkBuffer readback = VK_NULL_HANDLE;
++      result = vkCreateBuffer(device, &readback_info, nullptr, &readback);
++      require(result == VK_SUCCESS, "create readback buffer", result);
++      VkMemoryRequirements readback_requirements{};
++      vkGetBufferMemoryRequirements(device, readback, &readback_requirements);
++      VkMemoryAllocateInfo readback_memory_info{
++         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++      readback_memory_info.allocationSize = readback_requirements.size;
++      readback_memory_info.memoryTypeIndex =
++         pick_memory(readback_requirements.memoryTypeBits,
++                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++      VkDeviceMemory readback_memory = VK_NULL_HANDLE;
++      result = vkAllocateMemory(device, &readback_memory_info, nullptr,
++                                &readback_memory);
++      require(result == VK_SUCCESS, "allocate readback memory", result);
++      result = vkBindBufferMemory(device, readback, readback_memory, 0);
++      require(result == VK_SUCCESS, "bind readback buffer", result);
++      void *readback_data = nullptr;
++      result = vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0,
++                           &readback_data);
++      require(result == VK_SUCCESS, "map readback buffer", result);
++
++      VkPipelineLayoutCreateInfo layout_info{
++         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++      VkPipelineLayout layout = VK_NULL_HANDLE;
++      result = vkCreatePipelineLayout(device, &layout_info, nullptr, &layout);
++      require(result == VK_SUCCESS, "create layout", result);
++
++      VkShaderModule modules[3] = {};
++      const uint32_t *sources[3] = {vertex_spirv, geometry_spirv, fragment_spirv};
++      const size_t sizes[3] = {sizeof(vertex_spirv), sizeof(geometry_spirv),
++                               sizeof(fragment_spirv)};
++      const VkShaderStageFlagBits stages[3] = {VK_SHADER_STAGE_VERTEX_BIT,
++                                               VK_SHADER_STAGE_GEOMETRY_BIT,
++                                               VK_SHADER_STAGE_FRAGMENT_BIT};
++      VkPipelineShaderStageCreateInfo stage_infos[3]{};
++      for (unsigned i = 0; i < 3; ++i) {
++         VkShaderModuleCreateInfo module_info{
++            VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++         module_info.codeSize = sizes[i];
++         module_info.pCode = sources[i];
++         result = vkCreateShaderModule(device, &module_info, nullptr, &modules[i]);
++         require(result == VK_SUCCESS, "create module", result);
++         stage_infos[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++         stage_infos[i].stage = stages[i];
++         stage_infos[i].module = modules[i];
++         stage_infos[i].pName = "main";
++      }
++      /* The vertex/fragment pair keeps the hardware vertex stage; the second
++       * configuration routes the same points through a geometry stage. */
++      const VkPipelineShaderStageCreateInfo direct_stages[2] = {stage_infos[0],
++                                                               stage_infos[2]};
++
++      VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++      pool_info.queueFamilyIndex = queue;
++      VkCommandPool pool = VK_NULL_HANDLE;
++      result = vkCreateCommandPool(device, &pool_info, nullptr, &pool);
++      require(result == VK_SUCCESS, "create command pool", result);
++      VkCommandBufferAllocateInfo allocate{
++         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++      allocate.commandPool = pool;
++      allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++      allocate.commandBufferCount = 1;
++      VkCommandBuffer command = VK_NULL_HANDLE;
++      result = vkAllocateCommandBuffers(device, &allocate, &command);
++      require(result == VK_SUCCESS, "allocate command", result);
++
++      const VkVertexInputBindingDescription binding{0, sizeof(Vertex),
++                                                    VK_VERTEX_INPUT_RATE_VERTEX};
++      const VkVertexInputAttributeDescription attributes[2] = {
++         {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, position)},
++         {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, color)},
++      };
++      VkPipelineVertexInputStateCreateInfo vi{
++         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++      vi.vertexBindingDescriptionCount = 1;
++      vi.pVertexBindingDescriptions = &binding;
++      vi.vertexAttributeDescriptionCount = 2;
++      vi.pVertexAttributeDescriptions = attributes;
++      VkPipelineInputAssemblyStateCreateInfo ia{
++         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
++      ia.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
++      VkViewport viewport{0.0f, 0.0f, float(extent), float(extent), 0.0f, 1.0f};
++      VkRect2D scissor{{0, 0}, {extent, extent}};
++      VkPipelineViewportStateCreateInfo vp{
++         VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
++      vp.viewportCount = 1;
++      vp.pViewports = &viewport;
++      vp.scissorCount = 1;
++      vp.pScissors = &scissor;
++      VkPipelineRasterizationStateCreateInfo rs{
++         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
++      rs.polygonMode = VK_POLYGON_MODE_FILL;
++      rs.cullMode = VK_CULL_MODE_NONE;
++      rs.lineWidth = 1.0f;
++      VkPipelineMultisampleStateCreateInfo ms{
++         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
++      ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
++      VkPipelineColorBlendAttachmentState blend_attachment{};
++      blend_attachment.colorWriteMask = 0xf;
++      VkPipelineColorBlendStateCreateInfo blend{
++         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
++      blend.attachmentCount = 1;
++      blend.pAttachments = &blend_attachment;
++      VkFormat color_format = image_info.format;
++      VkPipelineRenderingCreateInfo rendering{
++         VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
++      rendering.colorAttachmentCount = 1;
++      rendering.pColorAttachmentFormats = &color_format;
++
++      VkPipeline pipelines[iterations] = {};
++      for (uint32_t i = 0; i < iterations; ++i) {
++         VkGraphicsPipelineCreateInfo pipeline_info{
++            VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
++         pipeline_info.pNext = &rendering;
++         pipeline_info.stageCount = i ? 3 : 2;
++         pipeline_info.pStages = i ? stage_infos : direct_stages;
++         pipeline_info.pVertexInputState = &vi;
++         pipeline_info.pInputAssemblyState = &ia;
++         pipeline_info.pViewportState = &vp;
++         pipeline_info.pRasterizationState = &rs;
++         pipeline_info.pMultisampleState = &ms;
++         pipeline_info.pColorBlendState = &blend;
++         pipeline_info.layout = layout;
++         result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
++                                            &pipeline_info, nullptr, &pipelines[i]);
++         require(result == VK_SUCCESS, "create point pipeline", result);
++      }
++
++      VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++      begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++      result = vkBeginCommandBuffer(command, &begin);
++      require(result == VK_SUCCESS, "begin command", result);
++      for (uint32_t i = 0; i < iterations; ++i) {
++         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
++         color.imageView = views[i];
++         color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++         color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++         VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};
++         render.renderArea = scissor;
++         render.layerCount = 1;
++         render.colorAttachmentCount = 1;
++         render.pColorAttachments = &color;
++         const VkDeviceSize offset = 0;
++         vkCmdBeginRendering(command, &render);
++         vkCmdBindVertexBuffers(command, 0, 1, &vertex_buffer, &offset);
++         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[i]);
++         vkCmdDraw(command, uint32_t(vertices.size()), 1, 0, 0);
++         vkCmdEndRendering(command);
++
++         VkImageMemoryBarrier to_source{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++         to_source.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++         to_source.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++         to_source.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++         to_source.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++         to_source.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++         to_source.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++         to_source.image = images[i];
++         to_source.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
++                              nullptr, 1, &to_source);
++         VkBufferImageCopy region{};
++         region.bufferOffset = slice * i;
++         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++         region.imageExtent = {extent, extent, 1};
++         vkCmdCopyImageToBuffer(command, images[i],
++                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback,
++                                1, &region);
++      }
++      result = vkEndCommandBuffer(command);
++      require(result == VK_SUCCESS, "end command", result);
++
++      VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++      VkFence fence = VK_NULL_HANDLE;
++      result = vkCreateFence(device, &fence_info, nullptr, &fence);
++      require(result == VK_SUCCESS, "create fence", result);
++      VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++      submit.commandBufferCount = 1;
++      submit.pCommandBuffers = &command;
++      result = vkQueueSubmit(device_queue, 1, &submit, fence);
++      require(result == VK_SUCCESS, "submit command", result);
++      result = vkWaitForFences(device, 1, &fence, VK_TRUE, 20000000000ull);
++      require(result == VK_SUCCESS, "point draw retired", result);
++
++      const auto *pixels = static_cast<const uint8_t *>(readback_data);
++      for (uint32_t i = 0; i < iterations; ++i) {
++         const char *stage = i ? "geometry" : "vertex";
++         for (uint32_t point = 0; point < 8; ++point) {
++            const int want = int(255.0f * float(point + 1) / 16.0f + 0.5f);
++            uint32_t covered = 0;
++            for (VkDeviceSize o = 0; o < slice; o += 4) {
++               const uint8_t *pixel = pixels + slice * i + o;
++               if (pixel[0] > 200 && std::abs(int(pixel[1]) - want) <= 3)
++                  ++covered;
++            }
++            std::printf("%s stage point %u (%.2f, %.2f) covered %u\n", stage,
++                        point, centers[point][0], centers[point][1], covered);
++            require(covered != 0, "point outside the view volume was discarded");
++         }
++      }
++
++      vkDestroyFence(device, fence, nullptr);
++      for (uint32_t i = 0; i < iterations; ++i)
++         vkDestroyPipeline(device, pipelines[i], nullptr);
++      vkDestroyCommandPool(device, pool, nullptr);
++      for (VkShaderModule module : modules)
++         vkDestroyShaderModule(device, module, nullptr);
++      vkDestroyPipelineLayout(device, layout, nullptr);
++      vkDestroyBuffer(device, vertex_buffer, nullptr);
++      vkFreeMemory(device, vertex_memory, nullptr);
++      vkDestroyBuffer(device, readback, nullptr);
++      vkFreeMemory(device, readback_memory, nullptr);
++      for (uint32_t i = 0; i < iterations; ++i) {
++         vkDestroyImageView(device, views[i], nullptr);
++         vkDestroyImage(device, images[i], nullptr);
++         vkFreeMemory(device, image_memory[i], nullptr);
++      }
++      vkDestroyDevice(device, nullptr);
++   }
++   vkDestroyInstance(instance, nullptr);
++   return 0;
++}

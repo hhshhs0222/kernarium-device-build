@@ -1,0 +1,1296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yi Xie <imxieyi@users.noreply.github.com>
+Date: Mon, 7 Sep 2026 12:43:17 +0900
+Subject: [PATCH] kosmickrisp: survive Metal command queue timeouts
+
+Metal reports MTL4CommandQueueErrorTimeout when one submission exceeds the
+time the system allows, which is not the same as the GPU failing or the
+device breaking. An instrumented ES31-for-GL shard measured the two
+timed-out submissions of its run executing for 0.177804 s and 0.438908 s
+while a submission that succeeded in the same run executed for 0.452050 s,
+longer than either, and both cases that carried a timeout still verified
+their own rendered output as a pass. How long the GPU ran does not predict
+the report.
+
+The commit callback answered every command queue error with permanent
+device loss. One report therefore destroyed a queue that kept working,
+failed the Venus context and aborted the whole guest CTS process after 115
+of 3906 cases. Two campaign shards died worse: the timeout was followed
+immediately by a texture descriptor whose width and height were both zero,
+and Metal answers that with an assertion inside
+-[MTLTextureDescriptorInternal validateWithDevice:] that ends the host
+process.
+
+Classify the failure from the execution interval Metal reports alongside
+it. A timeout Metal accounted for from start to finish leaves a live queue
+behind, so it is reported and survived rather than thrown away along with
+every result that would have followed it; a shard carrying six such reports
+resolved all 3906 of its cases. What the report puts in doubt is that one
+submission's contents, which this driver cannot repair and Vulkan cannot
+express short of device loss, so the report says exactly that instead of
+claiming the results are good.
+
+What separates a live queue from a stopped one is whether Metal admitted
+the submission, not whether it measured execution for it. A Vulkan CTS
+fraction on an A15 reported three timeouts in a row: the first two carried
+an execution interval and were survived without disturbing the run, and the
+third reported an equal start and end. That third report is the queue
+killing work it had already taken, which is what it does to whatever is
+queued behind a submission that has just timed out. Reading it as a hang
+lost a queue that was running, wedged the guest and ended the fraction
+97,646 cases early. So a timeout for a submission carrying a start
+timestamp is survived, and only one the queue never admitted, or started
+and abandoned without ever timestamping an end, still loses the device.
+
+Every other error stays device loss too, carrying the error name, the
+execution interval and the raw host GPU clock so it stays visible and two
+processes that fail at once line up against each other. One classifier
+decides both the disposition and the wording, and Metal's own text goes
+last, so a long message cannot truncate away what happened.
+
+The report also carries the reason the system gives, which Metal nests
+under the error. A GPU hang in any process makes the system discard the
+in-flight work of every process, and Metal reports each discard with the
+same timeout code and an execution interval of tens of milliseconds, so
+without the reason a bystander reads as the culprit. On an M1 Ultra a
+render loop's submissions failed with "Discarded (victim of GPU
+error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)"
+while another process's own report read "Caused GPU Hang Error
+(00000003:kIOGPUCommandBufferCallbackErrorHang)", and each of the six
+timeouts that glmark2, Android and CTS guests whose own work does not hang
+reported on a shared host in one day was such a discard.
+
+Refuse an image extent Metal cannot represent before it reaches Metal.
+Vulkan already requires every texture descriptor size field to be at least
+one, so a conforming caller sees no difference, but this driver serves a
+guest across a protocol and has to answer an out-of-contract image with a
+Vulkan error instead of with the host process. A chroma plane divides the
+image extent, so the check belongs per plane, and the two entry points that
+cannot report an error now answer with no memory requirement and an empty
+subresource layout.
+
+Make the bridge's mtl_command_queue_error_to_string name every command
+queue error as well, including the deprecated device removal code and
+codes this driver predates, instead of leaving an unmodeled value without
+a name on the error path. The report and its test use that one function.
+
+The diagnostics topic that owns the message predates the KosmicKrisp test
+scaffolding by fourteen topics, so this contract and its regression tests
+land as their own topic rather than perturbing an unrelated topic's patch.
+
+An end timestamp is only a measurement while it is credible. Metal puts a
+fixed placeholder in the end timestamp of a submission it has no end for at
+all: every genuine hang an A15 has reported carries
+gpu_end_s=6148826548.220315, and the report claimed the GPU had accounted
+for six billion seconds of execution. That placeholder is the one thing in
+a report that separates a submission whose own work never finished from one
+the queue killed on entry, so an interval longer than a minute -- already
+far past anything a stopped workload can have measured -- is not an
+interval, and such a report says the GPU started the submission and never
+reported it finishing. The disposition does not change: Metal admitted the
+submission, so the timeout is still survived.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/bridge/mtl_command_queue.m    |  26 ++
+ src/kosmickrisp/bridge/mtl_types.h            |   7 +
+ src/kosmickrisp/bridge/vk_to_mtl_map.c        |   8 +-
+ src/kosmickrisp/bridge/vk_to_mtl_map.h        |   2 +
+ src/kosmickrisp/vulkan/kk_buffer_view.c       |  21 +
+ src/kosmickrisp/vulkan/kk_image.c             |  39 +-
+ src/kosmickrisp/vulkan/kk_image_extent.c      |  15 +
+ src/kosmickrisp/vulkan/kk_image_extent.h      |  34 ++
+ src/kosmickrisp/vulkan/kk_image_layout.c      |  21 +-
+ src/kosmickrisp/vulkan/kk_image_layout.h      |  12 +-
+ src/kosmickrisp/vulkan/kk_queue.c             |  24 +-
+ src/kosmickrisp/vulkan/kk_queue_error.c       | 120 +++++
+ src/kosmickrisp/vulkan/kk_queue_error.h       |  72 +++
+ src/kosmickrisp/vulkan/meson.build            |  31 ++
+ .../vulkan/tests/test_image_extent.c          | 112 +++++
+ .../vulkan/tests/test_queue_error.c           | 422 ++++++++++++++++++
+ 16 files changed, 941 insertions(+), 25 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_image_extent.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_image_extent.h
+ create mode 100644 src/kosmickrisp/vulkan/kk_queue_error.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_queue_error.h
+ create mode 100644 src/kosmickrisp/vulkan/tests/test_image_extent.c
+ create mode 100644 src/kosmickrisp/vulkan/tests/test_queue_error.c
+
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index a43bb13ca72ad8d33bdacd080742ff90c0915ce7..08008fef7e61bb41e60053e8c610ccad0b9af936 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -28,10 +28,36 @@
+       [opt addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+          @autoreleasepool {
+             NSError *error = feedback.error;
++            /* The top-level error names only its domain and code; the
++             * system's account of the failure is nested under it. Keep the
++             * most specific description and the innermost error's domain and
++             * code. The walk is bounded in case a chain ever loops. */
++            NSError *described = nil, *innermost = nil;
++            NSError *nested = error.userInfo[NSUnderlyingErrorKey];
++            for (unsigned depth = 0u;
++                 depth < 8u && [nested isKindOfClass:[NSError class]];
++                 ++depth, nested = nested.userInfo[NSUnderlyingErrorKey]) {
++               if (nested.userInfo[NSLocalizedDescriptionKey] != nil)
++                  described = nested;
++               innermost = nested;
++            }
++            NSString *reason = nil;
++            if (innermost != nil) {
++               NSString *code = [NSString
++                  stringWithFormat:@"[%@ %ld]", innermost.domain,
++                                   (long)innermost.code];
++               reason = described != nil
++                           ? [NSString
++                                stringWithFormat:@"%@ %@",
++                                                 described.localizedDescription,
++                                                 code]
++                           : code;
++            }
+             struct mtl_feedback_data feedback_data = (struct mtl_feedback_data){
+                .user_data = data,
+                .error_message =
+                   error ? error.localizedDescription.UTF8String : NULL,
++               .reason = reason.UTF8String,
+                .gpu_start = feedback.GPUStartTime,
+                .gpu_end = feedback.GPUEndTime,
+                .error = error
+diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
+index f60ad2721dd26c0c2c06d5a2e3eff3de296eb657..b6ed24d792ca6384a07b463967d9b158b2acee82 100644
+--- a/src/kosmickrisp/bridge/mtl_types.h
++++ b/src/kosmickrisp/bridge/mtl_types.h
+@@ -374,6 +374,13 @@ struct mtl_texture_memory_copy {
+ struct mtl_feedback_data {
+    void *user_data;
+    const char *error_message;
++   /* What the system says happened: the most specific description Metal
++    * nests under the error, with the innermost nested error's domain and
++    * code, or NULL when Metal nests none. A submission that hung the GPU and
++    * one the system discarded while recovering from another submission's
++    * hang, in this process or any other, share one Metal error code; only
++    * this tells them apart. */
++   const char *reason;
+    double gpu_start;
+    double gpu_end;
+    enum mtl_command_queue_error error;
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+index cc7cfc49a8a97523f74f3552273d145d1ee4ef1d..6968bef2c7509c8973e18da3b6cebb60f78e3cc0 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.c
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+@@ -281,7 +281,11 @@ mtl_command_queue_error_to_string(enum mtl_command_queue_error error)
+       return "MTL_COMMAND_QUEUE_ERROR_ACCESS_REVOKED";
+    case MTL_COMMAND_QUEUE_ERROR_INTERNAL:
+       return "MTL_COMMAND_QUEUE_ERROR_INTERNAL";
+-   default:
+-      UNREACHABLE("Unsupported error value");
+    }
++
++   /* Metal owns this enumeration. Device removal (4) is deprecated rather than
++    * absent, and a newer system can report a code this driver predates, so an
++    * unmodeled value must still describe itself instead of leaving the error
++    * path without a name. */
++   return "MTL_COMMAND_QUEUE_ERROR_UNKNOWN";
+ }
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.h b/src/kosmickrisp/bridge/vk_to_mtl_map.h
+index fa4b9cde1df9456a76b4fa4066081d08bf6cbfed..48962190dc0cd4d9699e9aa303e482f1897ab424 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.h
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.h
+@@ -79,6 +79,8 @@ enum mtl_index_type index_size_in_bytes_to_mtl_index_type(unsigned bytes);
+ 
+ unsigned mtl_index_type_to_size_B(enum mtl_index_type type);
+ 
++/* Stable name for any Metal command queue error, including codes this driver
++ * does not model. Never returns NULL. */
+ const char *
+ mtl_command_queue_error_to_string(enum mtl_command_queue_error error);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_buffer_view.c b/src/kosmickrisp/vulkan/kk_buffer_view.c
+index a00bcebba203801ba4965be0200de10b70e2b392..dc3d39977a31268a5c6c9eddb959153d537bb0a6 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer_view.c
++++ b/src/kosmickrisp/vulkan/kk_buffer_view.c
+@@ -12,6 +12,7 @@
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_format.h"
++#include "kk_image_extent.h"
+ #include "kk_image_layout.h"
+ #include "kk_nir_lower_vbo.h"
+ #include "kk_physical_device.h"
+@@ -146,6 +147,26 @@ kk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+          (raw ? view->vk.elements * element_size_B : view->vk.range) +
+          tail_offset_B,
+    };
++
++   /* Metal refuses a texture descriptor it cannot represent by aborting the
++    * process, so an empty view has to become a Vulkan error here. */
++   const struct kk_image_extent extent = {
++      .width_px = layout.width_px,
++      .height_px = layout.height_px,
++      .depth_px = layout.depth_px,
++      .layers = layout.layers,
++      .levels = layout.levels,
++      .sample_count_sa = layout.sample_count_sa,
++   };
++   if (!kk_image_extent_is_creatable(&extent)) {
++      vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
++      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
++                       "no Metal texture describes a texel buffer view of %u "
++                       "elements at texel offset %u",
++                       (unsigned)view->vk.elements,
++                       (unsigned)view->texel_offset);
++   }
++
+    view->mtl_texel_buffer_handle = mtl_new_texture_with_descriptor_linear(
+       buffer->mtl_handle, &layout, aligned_offset_B);
+    if (!view->mtl_texel_buffer_handle) {
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 44c6720e48a0245d596c9253ae5c697c4c8928e8..e471adeb520cc849e53c3bd0b7e85cdb259a8412 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -569,9 +569,24 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
+          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[0] : 1;
+       const uint8_t height_scale =
+          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[1] : 1;
+-      kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
+-                           width_scale, height_scale,
+-                           &image->planes[plane].layout);
++      VkResult result = kk_image_layout_init(
++         dev, &image->vk, vk_format_to_pipe_format(format), width_scale,
++         height_scale, &image->planes[plane].layout);
++      if (result != VK_SUCCESS) {
++         /* No plane owns a Metal object yet, so undoing vk_image_init() is the
++          * whole cleanup. */
++         vk_image_finish(&image->vk);
++         return vk_errorf(dev, result,
++                          "no Metal texture describes plane %u of a "
++                          "%ux%ux%u image with %u layers, %u levels and "
++                          "%u samples",
++                          (unsigned)plane, (unsigned)pCreateInfo->extent.width,
++                          (unsigned)pCreateInfo->extent.height,
++                          (unsigned)pCreateInfo->extent.depth,
++                          (unsigned)pCreateInfo->arrayLayers,
++                          (unsigned)pCreateInfo->mipLevels,
++                          (unsigned)pCreateInfo->samples);
++      }
+    }
+ 
+    return VK_SUCCESS;
+@@ -744,11 +759,14 @@ kk_GetDeviceImageMemoryRequirements(VkDevice device,
+                                     VkMemoryRequirements2 *pMemoryRequirements)
+ {
+    VK_FROM_HANDLE(kk_device, dev, device);
+-   ASSERTED VkResult result;
+    struct kk_image image = {0};
+ 
+-   result = kk_image_init(dev, &image, pInfo->pCreateInfo);
+-   assert(result == VK_SUCCESS);
++   /* This entry point cannot report an error, so an image the driver refuses
++    * answers with no memory requirement at all rather than with a stale one. */
++   if (kk_image_init(dev, &image, pInfo->pCreateInfo) != VK_SUCCESS) {
++      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
++      return;
++   }
+ 
+    const VkImageAspectFlags aspects =
+       image.disjoint ? pInfo->planeAspect : image.vk.aspects;
+@@ -827,11 +845,14 @@ kk_GetDeviceImageSubresourceLayoutKHR(
+    VkSubresourceLayout2KHR *pLayout)
+ {
+    VK_FROM_HANDLE(kk_device, dev, device);
+-   ASSERTED VkResult result;
+    struct kk_image image = {0};
+ 
+-   result = kk_image_init(dev, &image, pInfo->pCreateInfo);
+-   assert(result == VK_SUCCESS);
++   /* This entry point cannot report an error, so an image the driver refuses
++    * answers with an empty layout rather than with a stale one. */
++   if (kk_image_init(dev, &image, pInfo->pCreateInfo) != VK_SUCCESS) {
++      pLayout->subresourceLayout = (VkSubresourceLayout){0};
++      return;
++   }
+ 
+    kk_get_image_subresource_layout(dev, &image, pInfo->pSubresource, pLayout);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image_extent.c b/src/kosmickrisp/vulkan/kk_image_extent.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a430f7759e6bb113dd4149bc339340d63aae5610
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_image_extent.c
+@@ -0,0 +1,15 @@
++/*
++ * Copyright 2026 LunarG, Inc.
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_image_extent.h"
++
++bool
++kk_image_extent_is_creatable(const struct kk_image_extent *extent)
++{
++   return extent->width_px != 0u && extent->height_px != 0u &&
++          extent->depth_px != 0u && extent->layers != 0u &&
++          extent->levels != 0u && extent->sample_count_sa != 0u;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_image_extent.h b/src/kosmickrisp/vulkan/kk_image_extent.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2e928c33351888104b676a6f6d114a8946c52d7
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_image_extent.h
+@@ -0,0 +1,34 @@
++/*
++ * Copyright 2026 LunarG, Inc.
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef KK_IMAGE_EXTENT_H
++#define KK_IMAGE_EXTENT_H 1
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The size fields of one Metal texture descriptor. */
++struct kk_image_extent {
++   uint32_t width_px;
++   uint32_t height_px;
++   uint32_t depth_px;
++   uint32_t layers;
++   uint32_t levels;
++   uint32_t sample_count_sa;
++};
++
++/* Whether Metal will accept a texture descriptor of this size.
++ *
++ * Metal validates a texture descriptor with an assertion that ends the
++ * process, and it validates one for a heap size query just as it does for
++ * texture creation, so a zero in any of these fields costs the host rather
++ * than the Vulkan call. Vulkan already requires every one of them to be at
++ * least one, so refusing is invisible to a conforming caller. This driver
++ * serves a guest across a protocol, and a guest that has just lost its Vulkan
++ * device is exactly where an out-of-contract image arrives.
++ */
++bool kk_image_extent_is_creatable(const struct kk_image_extent *extent);
++
++#endif /* KK_IMAGE_EXTENT_H */
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index f65cb2c38c11e5809c71de90abdd6570ff162320..b746720288d3a4a4718a7974968b439b3fa86e7e 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -8,6 +8,7 @@
+ 
+ #include "kk_device.h"
+ #include "kk_format.h"
++#include "kk_image_extent.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/mtl_format.h"
+@@ -200,7 +201,7 @@ kk_image_layout_calc_tiled(const struct kk_device *dev,
+    assert(layout->level_offsets_B[layout->levels] <= layout->layer_stride_B);
+ }
+ 
+-void
++VkResult
+ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+                      enum pipe_format format, const uint8_t width_scale,
+                      const uint8_t height_scale, struct kk_image_layout *layout)
+@@ -235,9 +236,27 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+       layout->usage |= MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
+    }
+ 
++   /* Both branches below hand this layout to Metal, the tiled one immediately
++    * for a heap size query. Metal answers a descriptor it cannot represent
++    * with an assertion that ends the process, so a degenerate extent has to
++    * stop here and become a Vulkan error instead. A chroma plane divides the
++    * image extent, so a plane can be degenerate where the image is not. */
++   const struct kk_image_extent extent = {
++      .width_px = layout->width_px,
++      .height_px = layout->height_px,
++      .depth_px = layout->depth_px,
++      .layers = layout->layers,
++      .levels = layout->levels,
++      .sample_count_sa = layout->sample_count_sa,
++   };
++   if (!kk_image_extent_is_creatable(&extent))
++      return VK_ERROR_INITIALIZATION_FAILED;
++
+    if (layout->linear) {
+       kk_image_layout_calc_linear(dev, layout);
+    } else {
+       kk_image_layout_calc_tiled(dev, layout);
+    }
++
++   return VK_SUCCESS;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.h b/src/kosmickrisp/vulkan/kk_image_layout.h
+index 6b93665315420edc76b06d8f05c1052d5818a566..c8776dd8d4aeb6a99c29a63e08f5d64058cc278c 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.h
++++ b/src/kosmickrisp/vulkan/kk_image_layout.h
+@@ -229,9 +229,13 @@ bool kk_image_layout_can_optimize(VkImageUsageFlags usage, VkImageTiling tiling,
+                                   VkImageCreateFlags flags,
+                                   enum pipe_format format);
+ 
+-void kk_image_layout_init(const struct kk_device *dev,
+-                          const struct vk_image *image, enum pipe_format format,
+-                          const uint8_t width_scale, const uint8_t height_scale,
+-                          struct kk_image_layout *layout);
++/* Fill in one plane's layout. Returns VK_ERROR_INITIALIZATION_FAILED for an
++ * extent Metal cannot represent, which it refuses by aborting the process. */
++VkResult kk_image_layout_init(const struct kk_device *dev,
++                              const struct vk_image *image,
++                              enum pipe_format format,
++                              const uint8_t width_scale,
++                              const uint8_t height_scale,
++                              struct kk_image_layout *layout);
+ 
+ #endif /* KK_IMAGE_LAYOUT_H */
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index c9d180dcf7481440bfc4cc6b0c9ce09b675f5a2c..52f85b400486afc6cef134f8a1d819db3b81dc11 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -11,6 +11,7 @@
+ #include "kk_debug.h"
+ #include "kk_device.h"
+ #include "kk_physical_device.h"
++#include "kk_queue_error.h"
+ #include "kk_sync.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -23,15 +24,20 @@
+ static void
+ commit_callback(struct mtl_feedback_data *data)
+ {
+-   if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
+-      struct kk_device *dev = (struct kk_device *)data->user_data;
+-      fprintf(stderr, "KosmicKrisp command queue error: %s, message: %s\n",
+-              mtl_command_queue_error_to_string(data->error),
+-              data->error_message ?: "(none)");
+-      vk_device_set_lost(
+-         &dev->vk, "Command queue error: %s, with message \"%s\"",
+-         mtl_command_queue_error_to_string(data->error), data->error_message);
+-   }
++   if (data->error == MTL_COMMAND_QUEUE_ERROR_NONE)
++      return;
++
++   struct kk_device *dev = (struct kk_device *)data->user_data;
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   kk_queue_error_describe(report, sizeof(report), data);
++   fprintf(stderr, "KosmicKrisp %s\n", report);
++
++   /* A timeout Metal accounted for from start to finish leaves a live queue
++    * behind, so losing the device would discard every result that follows one
++    * contended submission. */
++   if (kk_queue_error_is_device_lost(data))
++      vk_device_set_lost(&dev->vk, "Metal %s", report);
+ }
+ 
+ static void
+diff --git a/src/kosmickrisp/vulkan/kk_queue_error.c b/src/kosmickrisp/vulkan/kk_queue_error.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..66e8e1e365f641dab079cb9816f465a953d82b11
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_queue_error.c
+@@ -0,0 +1,120 @@
++/*
++ * Copyright 2026 LunarG, Inc.
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kk_queue_error.h"
++
++#include "kosmickrisp/bridge/vk_to_mtl_map.h"
++
++#include <math.h>
++#include <stdio.h>
++
++/* Longest interval that can be a measurement. A system that reports a timeout
++ * has already stopped the workload, in tens of milliseconds on the tightest
++ * device this driver targets and in seconds anywhere, so a minute of reported
++ * execution is not a duration. Metal puts a fixed placeholder in the end
++ * timestamp of a submission it has no end for -- 6148826548.220315 on every
++ * report an A15 has produced, nine orders of magnitude past this bound -- and
++ * reading that as execution turned a submission with no reported end into a
++ * claim that the GPU ran it for 195 years. */
++static const double kk_longest_credible_execution_s = 60.0;
++
++bool
++kk_queue_error_has_execution_interval(const struct mtl_feedback_data *data)
++{
++   return isfinite(data->gpu_start) && isfinite(data->gpu_end) &&
++          data->gpu_start > 0.0 && data->gpu_end > data->gpu_start &&
++          data->gpu_end - data->gpu_start < kk_longest_credible_execution_s;
++}
++
++bool
++kk_queue_error_admitted_submission(const struct mtl_feedback_data *data)
++{
++   return isfinite(data->gpu_start) && isfinite(data->gpu_end) &&
++          data->gpu_start > 0.0 && data->gpu_end >= data->gpu_start;
++}
++
++bool
++kk_queue_error_is_device_lost(const struct mtl_feedback_data *data)
++{
++   if (data->error == MTL_COMMAND_QUEUE_ERROR_NONE)
++      return false;
++
++   /* A timeout is the one failure that leaves a live queue behind. Anything
++    * else stopped the queue. */
++   if (data->error != MTL_COMMAND_QUEUE_ERROR_TIMEOUT)
++      return true;
++
++   /* A start timestamp means Metal admitted the submission. Admitting it and
++    * reporting no execution for it is the queue killing work it had already
++    * taken, which is what it does to whatever is queued behind a submission
++    * that has just timed out; the queue is running, not stopped. Only a
++    * submission the queue never admitted, or one it started and abandoned
++    * without ever timestamping an end, says the queue itself stopped. */
++   return !kk_queue_error_admitted_submission(data);
++}
++
++void
++kk_queue_error_describe(char *buffer, size_t size,
++                        const struct mtl_feedback_data *data)
++{
++   if (buffer == NULL || size == 0u)
++      return;
++
++   char execution[96];
++
++   if (kk_queue_error_has_execution_interval(data)) {
++      snprintf(execution, sizeof(execution),
++               "the GPU accounted for %.6f s of execution",
++               data->gpu_end - data->gpu_start);
++   } else if (data->gpu_start == 0.0 && data->gpu_end == 0.0) {
++      snprintf(execution, sizeof(execution),
++               "the GPU never started this submission");
++   } else if (kk_queue_error_admitted_submission(data) &&
++              data->gpu_end > data->gpu_start) {
++      /* Admitted, and the end is the placeholder rather than a time, so the
++       * submission was still running when the queue gave up on it: admitted,
++       * no end reported. This names a submission whose own work never
++       * finished, as opposed to one the queue killed on entry. */
++      snprintf(execution, sizeof(execution),
++               "the GPU started this submission and never reported it "
++               "finishing");
++   } else if (kk_queue_error_admitted_submission(data)) {
++      snprintf(execution, sizeof(execution),
++               "the GPU started this submission and ran none of it");
++   } else {
++      snprintf(execution, sizeof(execution),
++               "the GPU reported no execution interval for this submission");
++   }
++
++   /* State the disposition the caller acts on, so a report can never claim
++    * something other than what happened to the device. */
++   const char *disposition =
++      kk_queue_error_is_device_lost(data)
++         ? "the queue stopped making progress and the device is lost"
++         : "the device survives and only this submission's results are in "
++           "doubt";
++
++   const char *message =
++      (data->error_message != NULL && data->error_message[0] != '\0')
++         ? data->error_message
++         : "(none)";
++   const char *reason = (data->reason != NULL && data->reason[0] != '\0')
++                           ? data->reason
++                           : "(none)";
++
++   /* The timestamps are the raw host GPU clock, so two processes that fail at
++    * once can be lined up against each other directly. Metal's own text goes
++    * last, the system's reason before the top-level message: they are the
++    * only unbounded parts, and truncating them must not take the disposition
++    * with it. */
++   snprintf(buffer, size,
++            "command queue error: %s (code %u), %s "
++            "(gpu_start_s=%.17g gpu_end_s=%.17g), so %s, reason: %s, "
++            "message: %s",
++            mtl_command_queue_error_to_string(data->error),
++            (unsigned)data->error, execution, data->gpu_start, data->gpu_end,
++            disposition, reason, message);
++}
+diff --git a/src/kosmickrisp/vulkan/kk_queue_error.h b/src/kosmickrisp/vulkan/kk_queue_error.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd564c9ec9f0039cb6f1ac08d94d9108f8f2fc9d
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_queue_error.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright 2026 LunarG, Inc.
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef KK_QUEUE_ERROR_H
++#define KK_QUEUE_ERROR_H 1
++
++#include "kosmickrisp/bridge/mtl_types.h"
++
++#include <stdbool.h>
++
++/* Upper bound on one report, including the terminating NUL. */
++#define KK_QUEUE_ERROR_REPORT_SIZE 512u
++
++/* Whether Metal accounted for this submission from a start to a credible later
++ * end. Metal leaves both timestamps at zero for a submission the GPU never
++ * scheduled, reports a start without a later end for one it abandoned, and puts
++ * a fixed placeholder in the end timestamp of one it admitted and reported no
++ * end for. None of those is a measurement. */
++bool
++kk_queue_error_has_execution_interval(const struct mtl_feedback_data *data);
++
++/* Whether this failure destroyed the device.
++ *
++ * A Metal command queue timeout says one submission exceeded the time the
++ * system allows, or was discarded while the system recovered from a hang
++ * another submission caused, in this process or any other; it does not say
++ * the device is broken. On a contended host the queue keeps accepting and
++ * completing work after such a report, and how long the GPU ran does not
++ * predict it: a submission executing for a fraction of a second is reported
++ * while a longer one on the same GPU succeeds. Losing the device would throw
++ * away a live queue and every result that would follow it, so a timeout for
++ * a submission Metal admitted is reported and survived. What such a report
++ * puts in doubt is that one submission's contents, which the driver cannot
++ * repair and Vulkan cannot express short of device loss; the work itself is
++ * where that shows.
++ *
++ * Every other error, and a timeout for a submission the queue never admitted
++ * or started and abandoned without an end timestamp, means the queue stopped
++ * making progress. That is a hang, and it stays device loss. A submission
++ * whose end is only Metal's placeholder is not one: it was admitted, no end
++ * was reported, and its timeout is survived like any other admitted one.
++ */
++bool kk_queue_error_is_device_lost(const struct mtl_feedback_data *data);
++
++/* Whether Metal took this submission on: it timestamped a start, and any end
++ * it reported is not before that start.
++ *
++ * A submission admitted and then reported with no execution is work the queue
++ * killed on entry, which is what it does to whatever is queued behind a
++ * submission that has just timed out. It says nothing about the queue's
++ * health, so it must not be read as one.
++ */
++bool kk_queue_error_admitted_submission(const struct mtl_feedback_data *data);
++
++/* Describe one failed Metal commit into buffer without allocating.
++ *
++ * Metal reports a commit failure asynchronously, long after the submission
++ * that caused it returned, so this report is the only evidence the failure
++ * leaves behind. It therefore always states what Metal accounted for, and
++ * the disposition kk_queue_error_is_device_lost() chose, so the report and
++ * the action can never disagree. It then carries the system's reason: a GPU
++ * hang in any process makes the system discard every process's in-flight
++ * work, and Metal reports each discard with the timeout code of the
++ * submission that hung, so only the reason says whether this submission
++ * hung the GPU or was thrown away during another's recovery.
++ */
++void kk_queue_error_describe(char *buffer, size_t size,
++                             const struct mtl_feedback_data *data);
++
++#endif /* KK_QUEUE_ERROR_H */
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 9461bb08818cd97cabe1974e48b4fde9b262e6a3..95c65b1ca17f1e8d03011f2c70f87306e5ecafbd 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -84,6 +84,8 @@ kk_files = files(
+   'kk_format.c',
+   'kk_gpl.h',
+   'kk_logic_op.h',
++  'kk_image_extent.h',
++  'kk_image_extent.c',
+   'kk_image_layout.h',
+   'kk_image_layout.c',
+   'kk_image_view.h',
+@@ -111,6 +113,8 @@ kk_files = files(
+   'kk_query_table.c',
+   'kk_queue.h',
+   'kk_queue.c',
++  'kk_queue_error.h',
++  'kk_queue_error.c',
+   'kk_sampler.h',
+   'kk_sampler.c',
+   'kk_shader.h',
+@@ -600,6 +604,33 @@ if with_tests
+     suite : ['kosmickrisp'],
+   )
+ 
++  test(
++    'kosmickrisp_queue_error',
++    executable(
++      'test_kosmickrisp_queue_error',
++      files(
++        'tests/test_queue_error.c',
++        'kk_queue_error.c',
++      ),
++      include_directories : [inc_include, inc_src],
++      dependencies : [idep_mtl_bridge],
++    ),
++    suite : ['kosmickrisp'],
++  )
++
++  test(
++    'kosmickrisp_image_extent',
++    executable(
++      'test_kosmickrisp_image_extent',
++      files(
++        'tests/test_image_extent.c',
++        'kk_image_extent.c',
++      ),
++      include_directories : [inc_include, inc_src],
++    ),
++    suite : ['kosmickrisp'],
++  )
++
+   test(
+     'kosmickrisp_depth_clip',
+     executable(
+diff --git a/src/kosmickrisp/vulkan/tests/test_image_extent.c b/src/kosmickrisp/vulkan/tests/test_image_extent.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..b34363d6226066b395d22bbf76852bc826b8a2d5
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/test_image_extent.c
+@@ -0,0 +1,112 @@
++/*
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kosmickrisp/vulkan/kk_image_extent.h"
++
++#include <assert.h>
++
++static struct kk_image_extent
++usable(void)
++{
++   return (struct kk_image_extent){
++      .width_px = 64u,
++      .height_px = 64u,
++      .depth_px = 1u,
++      .layers = 1u,
++      .levels = 1u,
++      .sample_count_sa = 1u,
++   };
++}
++
++/* The ordinary image every CTS case creates has to stay creatable. */
++static void
++check_a_usable_extent_is_accepted(void)
++{
++   struct kk_image_extent extent = usable();
++   assert(kk_image_extent_is_creatable(&extent));
++
++   extent.depth_px = 16u;
++   extent.layers = 6u;
++   extent.levels = 7u;
++   extent.sample_count_sa = 4u;
++   assert(kk_image_extent_is_creatable(&extent));
++
++   /* A one texel image is legal and must not be mistaken for a degenerate
++    * one. */
++   struct kk_image_extent single = usable();
++   single.width_px = 1u;
++   single.height_px = 1u;
++   assert(kk_image_extent_is_creatable(&single));
++}
++
++/* Metal answers a descriptor with a zero size field by asserting inside
++ * -[MTLTextureDescriptorInternal validateWithDevice:], which ends the host
++ * process. Two campaign shards died that way immediately after a command
++ * queue timeout, on a descriptor whose width and height were both zero, so
++ * every size field has to be refused before it reaches Metal. */
++static void
++check_every_zero_field_is_refused(void)
++{
++   struct kk_image_extent zero_width = usable();
++   zero_width.width_px = 0u;
++   assert(!kk_image_extent_is_creatable(&zero_width));
++
++   struct kk_image_extent zero_height = usable();
++   zero_height.height_px = 0u;
++   assert(!kk_image_extent_is_creatable(&zero_height));
++
++   /* The exact shape the campaign aborted on. */
++   struct kk_image_extent campaign = usable();
++   campaign.width_px = 0u;
++   campaign.height_px = 0u;
++   assert(!kk_image_extent_is_creatable(&campaign));
++
++   struct kk_image_extent zero_depth = usable();
++   zero_depth.depth_px = 0u;
++   assert(!kk_image_extent_is_creatable(&zero_depth));
++
++   struct kk_image_extent zero_layers = usable();
++   zero_layers.layers = 0u;
++   assert(!kk_image_extent_is_creatable(&zero_layers));
++
++   struct kk_image_extent zero_levels = usable();
++   zero_levels.levels = 0u;
++   assert(!kk_image_extent_is_creatable(&zero_levels));
++
++   struct kk_image_extent zero_samples = usable();
++   zero_samples.sample_count_sa = 0u;
++   assert(!kk_image_extent_is_creatable(&zero_samples));
++
++   struct kk_image_extent nothing = {0};
++   assert(!kk_image_extent_is_creatable(&nothing));
++}
++
++/* A chroma plane divides the image extent, so an image Vulkan accepts can
++ * still produce a degenerate plane. */
++static void
++check_a_subsampled_plane_can_be_refused(void)
++{
++   const uint32_t width_px = 1u;
++   const uint32_t height_px = 1u;
++
++   struct kk_image_extent luma = usable();
++   luma.width_px = width_px;
++   luma.height_px = height_px;
++   assert(kk_image_extent_is_creatable(&luma));
++
++   struct kk_image_extent chroma = usable();
++   chroma.width_px = width_px / 2u;
++   chroma.height_px = height_px / 2u;
++   assert(!kk_image_extent_is_creatable(&chroma));
++}
++
++int
++main(void)
++{
++   check_a_usable_extent_is_accepted();
++   check_every_zero_field_is_refused();
++   check_a_subsampled_plane_can_be_refused();
++   return 0;
++}
+diff --git a/src/kosmickrisp/vulkan/tests/test_queue_error.c b/src/kosmickrisp/vulkan/tests/test_queue_error.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c27a497960b46b4f5e8abdb880fde0c649b67f39
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/tests/test_queue_error.c
+@@ -0,0 +1,422 @@
++/*
++ * Copyright 2026 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "kosmickrisp/bridge/vk_to_mtl_map.h"
++#include "kosmickrisp/vulkan/kk_queue_error.h"
++
++#include <assert.h>
++#include <string.h>
++
++static struct mtl_feedback_data
++feedback(enum mtl_command_queue_error error, const char *message,
++         double gpu_start, double gpu_end)
++{
++   return (struct mtl_feedback_data){
++      .user_data = NULL,
++      .error_message = message,
++      .reason = NULL,
++      .gpu_start = gpu_start,
++      .gpu_end = gpu_end,
++      .error = error,
++   };
++}
++
++static void
++describe(char *buffer, size_t size, enum mtl_command_queue_error error,
++         const char *message, double gpu_start, double gpu_end)
++{
++   struct mtl_feedback_data data = feedback(error, message, gpu_start, gpu_end);
++
++   memset(buffer, 0x7f, size);
++   kk_queue_error_describe(buffer, size, &data);
++}
++
++/* Every code Metal can report must name itself. The enumeration belongs to
++ * Metal: device removal (4) is deprecated rather than absent, and a newer
++ * system can report a code this driver predates. */
++static void
++check_every_error_is_named(void)
++{
++   static const enum mtl_command_queue_error modeled[] = {
++      MTL_COMMAND_QUEUE_ERROR_NONE,
++      MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++      MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED,
++      MTL_COMMAND_QUEUE_ERROR_OUT_OF_MEMORY,
++      MTL_COMMAND_QUEUE_ERROR_ACCESS_REVOKED,
++      MTL_COMMAND_QUEUE_ERROR_INTERNAL,
++   };
++
++   for (unsigned i = 0u; i < sizeof(modeled) / sizeof(modeled[0]); ++i) {
++      const char *name = mtl_command_queue_error_to_string(modeled[i]);
++      assert(name != NULL);
++      assert(strncmp(name, "MTL_COMMAND_QUEUE_ERROR_", 24u) == 0);
++      assert(strcmp(name, "MTL_COMMAND_QUEUE_ERROR_UNKNOWN") != 0);
++   }
++
++   for (unsigned code = 0u; code < 32u; ++code) {
++      const char *name =
++         mtl_command_queue_error_to_string((enum mtl_command_queue_error)code);
++      assert(name != NULL);
++      assert(strncmp(name, "MTL_COMMAND_QUEUE_ERROR_", 24u) == 0);
++   }
++
++   /* Deprecated device removal and any future code still describe
++    * themselves instead of leaving the error path without a name. */
++   assert(
++      strcmp(mtl_command_queue_error_to_string((enum mtl_command_queue_error)4),
++             "MTL_COMMAND_QUEUE_ERROR_UNKNOWN") == 0);
++   assert(
++      strcmp(mtl_command_queue_error_to_string((enum mtl_command_queue_error)7),
++             "MTL_COMMAND_QUEUE_ERROR_UNKNOWN") == 0);
++}
++
++/* A timeout whose submission never reached the GPU is a stalled queue, not a
++ * workload that runs too long, and the report has to say which one it saw. */
++static void
++check_unexecuted_timeout_is_distinguished(void)
++{
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   describe(report, sizeof(report), MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++            "The operation couldn't be completed.", 0.0, 0.0);
++
++   assert(strstr(report, "MTL_COMMAND_QUEUE_ERROR_TIMEOUT") != NULL);
++   assert(strstr(report, "(code 1)") != NULL);
++   assert(strstr(report, "The operation couldn't be completed.") != NULL);
++   assert(strstr(report, "the GPU never started this submission") != NULL);
++   assert(strstr(report, "accounted for") == NULL);
++   assert(strstr(report, "the device is lost") != NULL);
++}
++
++/* A timeout Metal accounted for from start to finish leaves a live queue
++ * behind: the measured case executed for 0.177804 s while a 0.452050 s
++ * submission on the same host succeeded, and a shard carrying six such reports
++ * resolved all 3,906 of its cases. Losing the device throws away that queue
++ * and every result that would follow it, so the report must not. */
++static void
++check_accounted_timeout_keeps_the_device(void)
++{
++   struct mtl_feedback_data data = feedback(
++      MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++      "The operation couldn't be completed. (MTL4CommandQueueErrorDomain "
++      "error 1.)",
++      582690.09828587505, 582690.27608987503);
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   assert(kk_queue_error_has_execution_interval(&data));
++   assert(!kk_queue_error_is_device_lost(&data));
++
++   memset(report, 0x7f, sizeof(report));
++   kk_queue_error_describe(report, sizeof(report), &data);
++   /* The report has to keep the doubt with the submission rather than claim
++    * the results are good. */
++   assert(strstr(report, "the device survives") != NULL);
++   assert(strstr(report, "results are in doubt") != NULL);
++   assert(strstr(report, "the device is lost") == NULL);
++}
++
++/* A timeout for a submission the queue never admitted is the queue itself
++ * stopping, and that must still lose the device. */
++static void
++check_unadmitted_timeout_loses_the_device(void)
++{
++   /* Never scheduled. */
++   struct mtl_feedback_data never =
++      feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT, "timed out", 0.0, 0.0);
++   /* Started and abandoned, so Metal has no completion timestamp. */
++   struct mtl_feedback_data abandoned =
++      feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT, "timed out", 582690.5, 0.0);
++
++   assert(!kk_queue_error_has_execution_interval(&never));
++   assert(!kk_queue_error_has_execution_interval(&abandoned));
++   assert(!kk_queue_error_admitted_submission(&never));
++   assert(!kk_queue_error_admitted_submission(&abandoned));
++   assert(kk_queue_error_is_device_lost(&never));
++   assert(kk_queue_error_is_device_lost(&abandoned));
++}
++
++/* A submission Metal admitted and then reported with no execution is work the
++ * queue killed on entry, which is what it does to whatever sits behind a
++ * submission that has just timed out. A Vulkan CTS fraction measured three
++ * timeouts in a row on an A15: two carried an execution interval and were
++ * survived without disturbing the run, and the third reported an equal start
++ * and end. Losing the device on that third report wedged the guest and ended
++ * the run 97,646 cases early. */
++static void
++check_instant_timeout_keeps_the_device(void)
++{
++   struct mtl_feedback_data instant = feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++                                               "timed out", 582690.5, 582690.5);
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   assert(!kk_queue_error_has_execution_interval(&instant));
++   assert(kk_queue_error_admitted_submission(&instant));
++   assert(!kk_queue_error_is_device_lost(&instant));
++
++   memset(report, 0x7f, sizeof(report));
++   kk_queue_error_describe(report, sizeof(report), &instant);
++   assert(strstr(report, "ran none of it") != NULL);
++   assert(strstr(report, "the device survives") != NULL);
++   assert(strstr(report, "the device is lost") == NULL);
++}
++
++/* Only a timeout can be survivable. Every other failure loses work, so a
++ * complete execution interval must not excuse it, and a successful commit is
++ * never a loss. */
++static void
++check_only_timeouts_can_be_survived(void)
++{
++   static const enum mtl_command_queue_error fatal[] = {
++      MTL_COMMAND_QUEUE_ERROR_NOT_PERMITTED,
++      MTL_COMMAND_QUEUE_ERROR_OUT_OF_MEMORY,
++      MTL_COMMAND_QUEUE_ERROR_ACCESS_REVOKED,
++      MTL_COMMAND_QUEUE_ERROR_INTERNAL,
++      (enum mtl_command_queue_error)4, /* deprecated device removal */
++      (enum mtl_command_queue_error)7, /* a code this driver predates */
++   };
++
++   for (unsigned i = 0u; i < sizeof(fatal) / sizeof(fatal[0]); ++i) {
++      struct mtl_feedback_data ran =
++         feedback(fatal[i], "failed", 582690.09828587505, 582690.27608987503);
++      assert(kk_queue_error_has_execution_interval(&ran));
++      assert(kk_queue_error_is_device_lost(&ran));
++   }
++
++   struct mtl_feedback_data ok =
++      feedback(MTL_COMMAND_QUEUE_ERROR_NONE, NULL, 582690.5, 582690.6);
++   assert(!kk_queue_error_is_device_lost(&ok));
++}
++
++/* A campaign timeout measured 0.177804 s of GPU execution while a submission
++ * on another device completed successfully over the same interval, so the
++ * report has to carry both the duration and the raw host GPU clock that lines
++ * one process up against another. */
++static void
++check_executed_timeout_reports_its_interval(void)
++{
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   describe(report, sizeof(report), MTL_COMMAND_QUEUE_ERROR_TIMEOUT, "hung",
++            582690.09828587505, 582690.27608987503);
++
++   assert(strstr(report, "the GPU accounted for 0.177804 s of execution") !=
++          NULL);
++   assert(strstr(report, "gpu_start_s=582690.09828587505") != NULL);
++   assert(strstr(report, "gpu_end_s=582690.27608987503") != NULL);
++   assert(strstr(report, "never started") == NULL);
++}
++
++/* A submission Metal never scheduled has no host GPU clock reading, so a zero
++ * start is not an interval however the end reads. */
++static void
++check_unscheduled_submission_has_no_interval(void)
++{
++   struct mtl_feedback_data data =
++      feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT, "timed out", 0.0, 582690.5);
++
++   assert(!kk_queue_error_has_execution_interval(&data));
++   assert(kk_queue_error_is_device_lost(&data));
++}
++
++/* Metal reports start == end for a submission it admitted and ran none of;
++ * that is neither of the two cases above, and the report says so without
++ * claiming execution the GPU never performed. The disposition is the error's,
++ * not the interval's: this one is fatal because it is not a timeout. */
++static void
++check_degenerate_interval_is_not_claimed_as_execution(void)
++{
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   describe(report, sizeof(report), MTL_COMMAND_QUEUE_ERROR_INTERNAL, "oops",
++            582313.5, 582313.5);
++
++   assert(strstr(report, "ran none of it") != NULL);
++   assert(strstr(report, "never started") == NULL);
++   assert(strstr(report, "accounted for") == NULL);
++   assert(strstr(report, "the device is lost") != NULL);
++}
++
++/* A submission Metal started and abandoned reports an end before its start,
++ * which is not an admission and keeps the older wording. */
++static void
++check_abandoned_submission_reports_no_interval(void)
++{
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   describe(report, sizeof(report), MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++            "timed out", 582313.5, 0.0);
++
++   assert(strstr(report, "no execution interval") != NULL);
++   assert(strstr(report, "the device is lost") != NULL);
++}
++
++/* Metal puts a fixed placeholder in the end timestamp of a submission it has
++ * no end for. Every genuine hang an A15 has reported carries
++ * gpu_end_s=6148826548.220315, and reading it as a duration claimed the GPU had
++ * run one command buffer for six billion seconds. A submission whose own work
++ * never finished is still one Metal admitted, so it stays survivable; what it
++ * must not do is masquerade as a measured execution, because the placeholder is
++ * the only thing in the report that tells a hang apart from a submission the
++ * queue killed on entry. */
++static void
++check_placeholder_end_is_not_an_execution_interval(void)
++{
++   struct mtl_feedback_data hung =
++      feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++               "The operation couldn't be completed. "
++               "(MTL4CommandQueueErrorDomain error 1.)",
++               255318.84401850001, 6148826548.220315);
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   assert(!kk_queue_error_has_execution_interval(&hung));
++   assert(kk_queue_error_admitted_submission(&hung));
++   assert(!kk_queue_error_is_device_lost(&hung));
++
++   memset(report, 0x7f, sizeof(report));
++   kk_queue_error_describe(report, sizeof(report), &hung);
++   assert(strstr(report, "never reported it finishing") != NULL);
++   assert(strstr(report, "accounted for") == NULL);
++   assert(strstr(report, "ran none of it") == NULL);
++   assert(strstr(report, "the device survives") != NULL);
++
++   /* The raw timestamps still reach the reader, because the placeholder is
++    * itself the evidence. */
++   assert(strstr(report, "gpu_end_s=6148826548.220315") != NULL);
++
++   /* A minute of execution is already past anything a stopped workload can
++    * have measured, and a submission that really ran is unaffected. */
++   struct mtl_feedback_data minute = feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++                                              "timed out", 100.0, 160.0);
++   struct mtl_feedback_data brief = feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++                                             "timed out", 100.0, 159.0);
++   assert(!kk_queue_error_has_execution_interval(&minute));
++   assert(kk_queue_error_has_execution_interval(&brief));
++}
++
++/* Metal supplies no localized description for some failures. */
++static void
++check_missing_message_is_named(void)
++{
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++   describe(report, sizeof(report), MTL_COMMAND_QUEUE_ERROR_OUT_OF_MEMORY,
++            NULL, 0.0, 0.0);
++   assert(strstr(report, "message: (none)") != NULL);
++   assert(strstr(report, "(null)") == NULL);
++
++   describe(report, sizeof(report), MTL_COMMAND_QUEUE_ERROR_OUT_OF_MEMORY, "",
++            0.0, 0.0);
++   assert(strstr(report, "message: (none)") != NULL);
++}
++
++/* A GPU hang makes the system discard the in-flight work of every process,
++ * and Metal reports each discard with the same code as the submission that
++ * hung: on an M1 Ultra, a render loop's submissions failed with
++ * MTL4CommandQueueErrorDomain code 1 and about 23 ms of accounted execution
++ * while another process's vertex invocation was killed. Only the nested
++ * reason tells the culprit from the victim, so the report must carry it. */
++static void
++check_reason_tells_a_hang_from_a_discard(void)
++{
++   static const char message[] =
++      "The operation couldn't be completed. (MTL4CommandQueueErrorDomain "
++      "error 1.)";
++   static const char *const reasons[] = {
++      "Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang) "
++      "[IOGPUCommandQueueErrorDomain 3]",
++      "Discarded (victim of GPU error/recovery) "
++      "(00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim) "
++      "[IOGPUCommandQueueErrorDomain 5]",
++   };
++
++   for (unsigned i = 0u; i < sizeof(reasons) / sizeof(reasons[0]); ++i) {
++      struct mtl_feedback_data data =
++         feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT, message, 854712.72508050001,
++                  854712.74698000005);
++      data.reason = reasons[i];
++      char report[KK_QUEUE_ERROR_REPORT_SIZE];
++
++      kk_queue_error_describe(report, sizeof(report), &data);
++      assert(strstr(report, "accounted for 0.021900 s") != NULL);
++      assert(strstr(report, "the device survives") != NULL);
++      assert(strstr(report, reasons[i]) != NULL);
++      assert(strstr(report, message) != NULL);
++      /* The reason precedes Metal's top-level text. */
++      assert(strstr(report, "reason: ") < strstr(report, "message: "));
++   }
++
++   /* Without a nested error the report says so rather than inventing one. */
++   char report[KK_QUEUE_ERROR_REPORT_SIZE];
++   describe(report, sizeof(report), MTL_COMMAND_QUEUE_ERROR_TIMEOUT, message,
++            1.0, 1.5);
++   assert(strstr(report, "reason: (none)") != NULL);
++}
++
++/* The report is written by an asynchronous Metal feedback handler, so it must
++ * stay inside the caller's buffer and stay NUL terminated. */
++static void
++check_report_is_bounded(void)
++{
++   char report[KK_QUEUE_ERROR_REPORT_SIZE + 1u];
++   char small[24];
++
++   static char long_message[2u * KK_QUEUE_ERROR_REPORT_SIZE];
++   memset(long_message, 'x', sizeof(long_message) - 1u);
++
++   describe(report, KK_QUEUE_ERROR_REPORT_SIZE,
++            MTL_COMMAND_QUEUE_ERROR_TIMEOUT, long_message, 0.0, 0.0);
++   report[KK_QUEUE_ERROR_REPORT_SIZE] = '\0';
++   assert(strlen(report) < KK_QUEUE_ERROR_REPORT_SIZE);
++
++   /* Metal owns the only unbounded field, so truncating it must not cost the
++    * reader the error, the execution interval or the disposition. */
++   assert(strstr(report, "MTL_COMMAND_QUEUE_ERROR_TIMEOUT") != NULL);
++   assert(strstr(report, "the GPU never started this submission") != NULL);
++   assert(strstr(report, "the device is lost") != NULL);
++
++   /* An unbounded reason is cut like the message, after the disposition. */
++   struct mtl_feedback_data long_reason =
++      feedback(MTL_COMMAND_QUEUE_ERROR_TIMEOUT, "message", 0.0, 0.0);
++   long_reason.reason = long_message;
++   memset(report, 0x7f, sizeof(report));
++   kk_queue_error_describe(report, KK_QUEUE_ERROR_REPORT_SIZE, &long_reason);
++   report[KK_QUEUE_ERROR_REPORT_SIZE] = '\0';
++   assert(strlen(report) < KK_QUEUE_ERROR_REPORT_SIZE);
++   assert(strstr(report, "the device is lost") != NULL);
++   assert(strstr(report, "reason: xxx") != NULL);
++
++   describe(small, sizeof(small), MTL_COMMAND_QUEUE_ERROR_TIMEOUT, "message",
++            0.0, 0.0);
++   assert(strlen(small) < sizeof(small));
++
++   /* A zero sized or absent buffer must not be written at all. */
++   struct mtl_feedback_data data = {
++      .error = MTL_COMMAND_QUEUE_ERROR_TIMEOUT,
++   };
++   char guard = 0x5a;
++   kk_queue_error_describe(&guard, 0u, &data);
++   assert(guard == 0x5a);
++   kk_queue_error_describe(NULL, sizeof(report), &data);
++}
++
++int
++main(void)
++{
++   check_every_error_is_named();
++   check_unexecuted_timeout_is_distinguished();
++   check_accounted_timeout_keeps_the_device();
++   check_unadmitted_timeout_loses_the_device();
++   check_instant_timeout_keeps_the_device();
++   check_only_timeouts_can_be_survived();
++   check_executed_timeout_reports_its_interval();
++   check_unscheduled_submission_has_no_interval();
++   check_degenerate_interval_is_not_claimed_as_execution();
++   check_abandoned_submission_reports_no_interval();
++   check_placeholder_end_is_not_an_execution_interval();
++   check_missing_message_is_named();
++   check_reason_tells_a_hang_from_a_discard();
++   check_report_is_bounded();
++   return 0;
++}

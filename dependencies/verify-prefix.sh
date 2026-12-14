@@ -198,6 +198,15 @@ lib/libfmt.a
 lib/libxxhash.a'
 printf '%s\n' "$required_files" | while IFS= read -r relative; do
 	[ -z "$relative" ] && continue
+	case "$relative" in
+	*FEXCore/*|include/fmt/*|include/xxhash.h|include/ankerl/*|\
+	lib/libFEXCore.a|lib/libFEXCore_Base.a|lib/libJemallocDummy.a|\
+	lib/libfmt.a|lib/libxxhash.a)
+		# Only the arm64-host x86-64 JIT needs FEXCore; an x86-64 host
+		# skips building it, and no iOS product links it.
+		[ "$HOST_ARCH" = arm64 ] || continue
+		;;
+	esac
 	[ -f "$PREFIX/$relative" ] || fail "required prefix file is missing: $relative"
 done
 

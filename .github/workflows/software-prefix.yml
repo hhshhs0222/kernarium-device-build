@@ -1,0 +1,57 @@
+name: software-prefix
+
+on:
+  workflow_dispatch:
+
+jobs:
+  software-prefix:
+    runs-on: macos-26
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Materialize pinned sources
+        run: |
+          set -o pipefail
+          sh dependencies/prepare.sh \
+            --product apple-gpu-vulkan-experiment \
+            --root external/sources 2>&1 | tail -20
+
+      - name: Fetch pinned archives
+        run: |
+          set -o pipefail
+          sh dependencies/prepare.sh \
+            --archive-manifest dependencies/llvm/archives.tsv 2>&1 | tail -20
+          du -sh .build/dependency-cache/archives 2>/dev/null || true
+
+      - name: Toolchain
+        run: |
+          brew list meson >/dev/null 2>&1 || brew install meson autoconf automake libtool pkg-config gettext
+          python3 -m pip install --user --break-system-packages mako packaging pyyaml 2>/dev/null \
+            || python3 -m pip install --user mako packaging pyyaml
+          meson --version
+          cmake --version | head -1
+          ninja --version
+
+      - name: Build device software prefix
+        run: |
+          set -o pipefail
+          sh dependencies/build-apple-gpu.sh \
+            --platform ios-software \
+            --source-root external/sources \
+            --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 \
+            --work-root .build/gpu-work/ios-software \
+            --jobs 3 2>&1 | tail -100
+
+      - name: Show prefix
+        if: always()
+        run: |
+          find .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 -maxdepth 2 2>/dev/null | head -30 || true
+
+      - name: Upload prefix
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-prefix-ios-device-software
+          path: .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64
+          if-no-files-found: warn

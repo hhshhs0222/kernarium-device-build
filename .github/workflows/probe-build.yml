@@ -1,0 +1,79 @@
+name: probe-build
+
+# Compiles the app target on a hosted runner that is not contended. The app
+# loads its runtime with dlopen, so the xcframeworks are neither linked nor
+# needed to compile: the only step that wants them is the embed phase, which
+# runs after every source file has been built. The step therefore reports what
+# the compiler says about the sources, and the Info.plist the build produced is
+# dumped before the missing frameworks can stop the job.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          set -euo pipefail
+          newest=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          sudo xcode-select -s "$newest"
+          xcodebuild -version
+
+      - name: Create stub frameworks
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          echo 'void uml_stub(void) {}' > "$root/stub.c"
+          xcrun --sdk iphoneos clang -arch arm64 -target arm64-apple-ios26.0 -c "$root/stub.c" -o "$root/stub.o"
+          xcrun libtool -static -o "$root/libstub.a" "$root/stub.o"
+          mkdir -p "$root/include/Stub"
+          echo '// stub' > "$root/include/Stub/Stub.h"
+          mkdir -p .build/kernarium-xcframeworks
+          for n in KRuntime_Android_6_18_4K KRuntime_6_18_4K MesaEGL MesaGallium KosmicKrisp HostBattery HostVideoEncoder wrapper; do
+            cp "$root/libstub.a" "$root/lib$n.a"
+            rm -rf "$root/inc_$n" && mkdir -p "$root/inc_$n/Stub"
+            echo "// stub for $n" > "$root/inc_$n/Stub/$n.h"
+            xcodebuild -create-xcframework -library "$root/lib$n.a" -headers "$root/inc_$n" \
+              -output ".build/kernarium-xcframeworks/$n.xcframework" >/dev/null
+          done
+          ls .build/kernarium-xcframeworks
+
+      - name: Build the app target
+        id: build
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Kernarium/Kernarium.xcodeproj \
+            -scheme Kernarium \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build 2>&1 | tee build.log | tail -n 120
+
+      - name: Report the compiler diagnostics
+        if: always()
+        run: |
+          grep -E '(error|warning): ' build.log | sort -u | head -n 80 || true
+
+      - name: Dump the generated Info.plist
+        if: always()
+        run: |
+          set -euo pipefail
+          plist=$(find build/DerivedData/Build/Products -name Info.plist -path '*Kernarium.app*' | head -1)
+          echo "plist: $plist"
+          [ -n "$plist" ] || exit 0
+          plutil -p "$plist"
+
+      - name: Summarise
+        if: always()
+        run: |
+          echo "build outcome: ${{ steps.build.outcome }}"
+          ls -R build/DerivedData/Build/Products 2>/dev/null | head -40

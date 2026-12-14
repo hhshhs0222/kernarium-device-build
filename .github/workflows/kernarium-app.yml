@@ -1,0 +1,210 @@
+name: kernarium-app
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label to build on (macos-26 or macos-15)"
+        required: false
+        default: macos-26
+
+jobs:
+  app:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 350
+    env:
+      UML_DEVICE_SOFTWARE_GRAPHICS: "1"
+      UML_XCFRAMEWORK_DEVICE_ONLY: "1"
+      UML_DEPENDENCY_PREFIX: ${{ github.workspace }}/.build/dependencies/macos-native-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          newest=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$newest" ]; then
+            echo "no Xcode 26 toolchain on this runner image:" >&2
+            ls -d /Applications/Xcode*.app >&2 || true
+            xcodebuild -version >&2 || true
+            exit 1
+          fi
+          sudo xcode-select -s "$newest"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Cache dependency prefixes
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/dependencies
+            .build/dependency-cache
+          key: deps-v2-${{ runner.os }}-${{ runner.arch }}
+          restore-keys: deps-v2-${{ runner.os }}-
+
+      - name: Toolchain (python)
+        run: |
+          set -o pipefail
+          python3 -m pip install --user --break-system-packages mako packaging pyyaml meson 2>/dev/null \
+            || python3 -m pip install --user mako packaging pyyaml meson
+          pybin="$HOME/Library/Python/$(python3 -c 'import sys;print("%d.%d" % sys.version_info[:2])')/bin"
+          echo "$pybin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Toolchain (brew, time boxed)
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_ENV_HINTS=1
+          for f in autoconf libtool pkg-config gettext; do
+            if brew list --versions "$f" >/dev/null 2>&1; then
+              echo "$f: already present"
+              continue
+            fi
+            echo "::group::brew install $f"
+            # macOS has no coreutils timeout; brew itself is bounded by the job limit.
+            if ! brew install "$f"; then
+              echo "$f: brew install failed, continuing"
+            fi
+            echo "::endgroup::"
+          done
+
+      - name: Man page toolchain shim
+        # GNU libiconv renders man/iconv.1.html with groff as part of `make all`.
+        # Homebrew has no Intel bottles any more, so `brew install groff` pulls in
+        # icu4c, cairo and gobject-introspection and those fail to build on the
+        # Tier 3 x86_64 image. Automated builds still want a groff, so hand them a
+        # minimal roff-to-HTML renderer that satisfies the rule without dragging in
+        # the whole graphics stack. Only the documentation output is affected.
+        run: |
+          mkdir -p "$RUNNER_TEMP/shims"
+          cat > "$RUNNER_TEMP/shims/groff" <<'SH'
+          #!/bin/sh
+          printf '<html><body><pre>\n'
+          sed -e 's/<\*/</g' -e 's/\*>/>/g' -e 's/^\.[A-Za-z].*$//' -e 's/\\f[BIRP]//g' -e 's/\\&//g'
+          printf '</pre></body></html>\n'
+          SH
+          chmod +x "$RUNNER_TEMP/shims/groff"
+          echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
+
+      - name: Toolchain (automake from source)
+        # Homebrew has no Intel bottles and its formula fetches automake from
+        # ftp.gnu.org, which stalls on this runner. automake is a pure Perl
+        # package, so build it from a fast mirror in a few seconds instead.
+        run: |
+          set -e
+          if command -v automake >/dev/null 2>&1; then
+            echo "automake: $(automake --version | head -1)"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/toolchain/src"
+          cd "$RUNNER_TEMP/toolchain/src"
+          url=https://mirrors.kernel.org/gnu/automake/automake-1.20.tar.xz
+          curl -fsSL --retry 3 --max-time 120 -o automake.tar.xz "$url"
+          tar -xf automake.tar.xz
+          cd automake-1.20
+          # Install beside Homebrew's autoconf/libtool so the packaged aclocal
+          # keeps finding the Libtool m4 macros (LT_INIT) it needs.
+          ./configure --prefix=/usr/local
+          make -j 3
+          sudo make install
+          automake --version | head -1
+
+      - name: Toolchain check
+        run: |
+          export PATH="$HOME/Library/Python/$(python3 -c 'import sys;print("%d.%d" % sys.version_info[:2])')/bin:$HOME/.local/bin:$PATH"
+          cmake --version | head -1
+          meson --version
+          ninja --version
+          autoreconf --version | head -1
+          automake --version | head -1
+          aclocal --version | head -1
+          pkg-config --version
+          command -v groff || echo "groff absent"
+
+      - name: Sources
+        run: |
+          set -o pipefail
+          sh dependencies/prepare.sh --product macos --root external/sources 2>&1 | tail -5
+          sh dependencies/prepare.sh --product apple-gpu-vulkan-experiment --root external/sources 2>&1 | tail -5
+          sh dependencies/prepare.sh --product ios-network --root external/sources 2>&1 | tail -5
+          sh dependencies/prepare.sh --archive-manifest dependencies/llvm/archives.tsv 2>&1 | tail -5
+
+      - name: Network prefix
+        run: |
+          set -o pipefail
+          sh dependencies/build.sh --source-root external/sources \
+            --prefix "$UML_DEPENDENCY_PREFIX" --jobs 3 2>&1 | tail -30
+          sh dependencies/build-ios-network.sh --platform ios \
+            --source-root external/sources \
+            --prefix .build/dependencies/ios-device-arm64/network \
+            --work-root .build/net-work/ios --jobs 3 2>&1 | tail -30
+
+      - name: GPU software prefix
+        run: |
+          set -o pipefail
+          sh dependencies/build-apple-gpu.sh --platform ios-software \
+            --source-root external/sources \
+            --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 \
+            --work-root .build/gpu-work/ios-software --jobs 3 2>&1 | tail -40
+
+      - name: Save the dependency prefixes
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .build/dependencies
+            .build/dependency-cache
+          key: deps-v1
+
+      - name: Android kernel artifact
+        run: |
+          mkdir -p kernel-bundle
+          curl -L --retry 3 -o kernel-bundle/kernel.tar.gz \
+            https://github.com/imxieyi/Kernarium/releases/download/andarium-1.2/android-6.18-arm64-4k-order3-fix-d1.tar.gz
+          tar -xzf kernel-bundle/kernel.tar.gz -C kernel-bundle
+          dir=$(find kernel-bundle -maxdepth 1 -type d -name 'android-6.18-*' | head -1)
+          [ -n "$dir" ] || { echo "no kernel artifact directory"; exit 1; }
+          echo "UML_ANDROID17_KERNEL_ARTIFACT_DIR=$PWD/$dir" >> "$GITHUB_ENV"
+          find "$dir" -maxdepth 2 | head -20
+
+      - name: Configure and build runtime
+        run: |
+          set -o pipefail
+          cmake --preset kernarium-ios-device-android \
+            -DUML_ANDROID17_KERNEL_ARTIFACT_DIR="$UML_ANDROID17_KERNEL_ARTIFACT_DIR" \
+            -DUML_DEPENDENCY_PREFIX="$UML_DEPENDENCY_PREFIX" \
+            -DUML_APPLE_GPU_SOFTWARE=ON 2>&1 | tail -40
+          cmake --build --preset kernarium-ios-device-android 2>&1 | tail -40
+
+      - name: Package frameworks
+        run: |
+          set -o pipefail
+          # The application loads its runtime through the runtime frameworks
+          # alone; it links no emulator package, so only they are packaged.
+          sh scripts/package-device-software-app.sh 2>&1 | tail -30
+
+      - name: Build the app
+        run: |
+          set -o pipefail
+          xcodebuild -project Kernarium/Kernarium.xcodeproj \
+            -scheme Kernarium -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Kernarium.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            archive 2>&1 | tail -40
+
+      - name: Package unsigned IPA
+        if: always()
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Kernarium.xcarchive/Products/Applications/*.app out/Payload/ 2>/dev/null || true
+          cd out && zip -qry ../Kernarium-unsigned.ipa Payload 2>/dev/null || true
+          ls -lh ../Kernarium-unsigned.ipa 2>/dev/null || true
+
+      - name: Upload app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernarium-unsigned-ipa
+          path: Kernarium-unsigned.ipa
+          if-no-files-found: warn

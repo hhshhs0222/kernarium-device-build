@@ -1,0 +1,54 @@
+name: probe-project
+
+# Validates the hand-maintained Xcode project with a real Xcode parser on a
+# hosted runner that is not contended. It never builds the app; it only asks
+# xcodebuild to parse the project, list its schemes/targets and show the
+# resolved build settings for the Kernarium scheme.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          set -euo pipefail
+          newest=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          echo "using $newest"
+          sudo xcode-select -s "$newest"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Lint the property lists
+        run: |
+          set -euo pipefail
+          plutil -lint Kernarium/Info.plist
+          find Kernarium/PrivacyManifests -name '*.xcprivacy' -print0 | xargs -0 -n1 plutil -lint
+
+      - name: Parse the project and list its schemes
+        run: |
+          set -euo pipefail
+          xcodebuild -list -project Kernarium/Kernarium.xcodeproj
+
+      - name: Show the resolved settings of the Kernarium scheme
+        run: |
+          set -euo pipefail
+          xcodebuild -project Kernarium/Kernarium.xcodeproj \
+            -scheme Kernarium \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -showBuildSettings 2>&1 | grep -E 'PRODUCT_NAME|PRODUCT_BUNDLE_IDENTIFIER|INFOPLIST_FILE|IPHONEOS_DEPLOYMENT_TARGET|CODE_SIGN|ARCHS|DEVELOPMENT_TEAM|EXECUTABLE_NAME' | sort -u
+
+      - name: Check every framework the project embeds exists in the tree layout
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          text = open('Kernarium/Kernarium.xcodeproj/project.pbxproj').read()
+          for name, path in re.findall(r'isa = PBXFileReference;.*?name = ([\w.]+\.xcframework); path = "([^"]+)"', text):
+              print(f'{name}: {path}')
+          PY

@@ -1,0 +1,43 @@
+name: publish-bundle
+
+# Repacks the upstream Android guest bundle into a .kern directory bundle,
+# zips it, and publishes it as a release asset. The cloud host cannot upload
+# gigabyte assets itself, so the runner does the transfer instead.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Fetch the upstream guest bundle
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o r33.tar.gz \
+            "https://github.com/imxieyi/Kernarium/releases/download/andarium-1.2/lineage24-mainline6.18-4k-20261201-los24-r33.tar.gz"
+
+      - name: Repack it as a .kern directory bundle
+        run: |
+          set -euo pipefail
+          tar xzf r33.tar.gz
+          mv lineage24-mainline6.18-4k-20261201-los24-r33 Andarium-Android-r33.kern
+          test -f Andarium-Android-r33.kern/boot/kernel-command-line.txt
+          test -f Andarium-Android-r33.kern/guest/system.img
+          test -f Andarium-Android-r33.kern/guest/partition-layout.json
+          rm -f r33.tar.gz
+          zip -q -r -1 Andarium-Android-r33.kern.zip Andarium-Android-r33.kern
+          ls -l Andarium-Android-r33.kern.zip
+
+      - name: Publish it to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload -R hhshhs0222/Kernarium android-bundle-r33 \
+            Andarium-Android-r33.kern.zip --clobber
+          gh release view -R hhshhs0222/Kernarium android-bundle-r33 \
+            --json assets --jq '.assets[].name'

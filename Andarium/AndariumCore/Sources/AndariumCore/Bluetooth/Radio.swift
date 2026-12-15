@@ -68,8 +68,13 @@ public struct BluetoothUUID: Hashable, Sendable {
 
     /// The 16 bytes, most significant first.
     public var bytes16: [UInt8] {
-        (0..<8).map { UInt8(truncatingIfNeeded: high >> UInt64(56 - 8 * $0)) }
-            + (0..<8).map { UInt8(truncatingIfNeeded: low >> UInt64(56 - 8 * $0)) }
+        let highBytes: [UInt8] = (0..<8).map { (index: Int) -> UInt8 in
+            UInt8(truncatingIfNeeded: high >> UInt64(56 - 8 * index))
+        }
+        let lowBytes: [UInt8] = (0..<8).map { (index: Int) -> UInt8 in
+            UInt8(truncatingIfNeeded: low >> UInt64(56 - 8 * index))
+        }
+        return highBytes + lowBytes
     }
 
     /// How ATT carries it: 2 bytes for a 16 bit UUID, else all 16 (a 32 bit

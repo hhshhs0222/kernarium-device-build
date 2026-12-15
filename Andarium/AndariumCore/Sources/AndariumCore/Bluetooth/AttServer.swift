@@ -223,11 +223,16 @@ final class AttServer {
 
     /// What the server holds, by its own count.
     var memoryUse: Int {
-        (table?.memoryUse ?? 0) + cache.bytes + preparedBytes + prepared.count * 48 + writeBytes + writes.count * 48
-            + queue.reduce(0) { $0 + $1.pdu.count + 32 } + queuedIndications.reduce(0) { $0 + $1.count + 24 } + cccd.count * 48
-            + notifying.count * 96 + carried.count * 96 + (notifyQueue.count + notifyOut.count + retiredOut.count) * 96
-            + (current?.request.count ?? 0)
-            + 512
+        // The sum is added up in steps: one expression long enough to name every
+        // table takes the type checker past its time limit.
+        let tables: Int = (table?.memoryUse ?? 0) + cache.bytes + preparedBytes + writeBytes
+        let entries: Int = prepared.count * 48 + writes.count * 48 + cccd.count * 48
+        let indications: Int = notifying.count * 96 + carried.count * 96
+        let outgoing: Int = (notifyQueue.count + notifyOut.count + retiredOut.count) * 96
+        let queued: Int = queue.reduce(0) { (total: Int, item) in total + item.pdu.count + 32 }
+        let pending: Int = queuedIndications.reduce(0) { (total: Int, item) in total + item.count + 24 }
+        let inFlight: Int = current?.request.count ?? 0
+        return tables + entries + indications + outgoing + queued + pending + inFlight + 512
     }
 
     /// The oldest write without response waits for the radio at most as long as a radio transaction.

@@ -163,9 +163,18 @@ public enum HciEvents {
     public static func leConnectionComplete(
         status: UInt8, handle: UInt16, peer: HciAddress, interval: UInt16, latency: UInt16, timeout: UInt16
     ) -> HciEvent {
-        le(
-            HciEventCode.LE.connectionComplete,
-            [status] + le16(handle) + [0, peer.type] + peer.bytes + le16(interval) + le16(latency) + le16(timeout) + [0])
+        // Built in steps, so each addition has one obvious type.
+        var parameters = [UInt8]()
+        parameters.append(status)
+        parameters += le16(handle)
+        parameters.append(0)
+        parameters.append(peer.type)
+        parameters += peer.bytes
+        parameters += le16(interval)
+        parameters += le16(latency)
+        parameters += le16(timeout)
+        parameters.append(0)
+        return le(HciEventCode.LE.connectionComplete, parameters)
     }
 
     public static func leConnectionUpdateComplete(

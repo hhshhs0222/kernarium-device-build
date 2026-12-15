@@ -159,8 +159,14 @@ public enum BugReportArchive {
         let parts = Calendar(identifier: .gregorian).dateComponents(
             [.year, .month, .day, .hour, .minute, .second], from: date)
         let year = max(0, (parts.year ?? 1980) - 1980)
-        let time = UInt16((parts.hour ?? 0) << 11 | (parts.minute ?? 0) << 5 | (parts.second ?? 0) / 2)
-        let day = UInt16(year << 9 | (parts.month ?? 1) << 5 | (parts.day ?? 1))
+        let hours: UInt16 = UInt16((parts.hour ?? 0) << 11)
+        let minutes: UInt16 = UInt16((parts.minute ?? 0) << 5)
+        let seconds: UInt16 = UInt16((parts.second ?? 0) / 2)
+        let time: UInt16 = hours | minutes | seconds
+        let years: UInt16 = UInt16(year << 9)
+        let months: UInt16 = UInt16((parts.month ?? 1) << 5)
+        let days: UInt16 = UInt16(parts.day ?? 1)
+        let day: UInt16 = years | months | days
         return (time, day)
     }
 }

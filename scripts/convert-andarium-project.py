@@ -77,7 +77,7 @@ def read_project():
     if not os.path.exists(SOURCE):
         # Already converted: the JSON project was moved aside by an earlier run
         # because Xcode 26 sees it first and refuses to read the folder.
-        raise SystemExit("%s is absent; nothing to convert" % SOURCE)
+        return None
     text = open(SOURCE, encoding="utf-8").read()
     text = re.sub(r",(\s*[}\]])", r"\1", text)
     return json.loads(text)
@@ -125,6 +125,11 @@ def build_settings_block(settings, indent="\t\t\t\t"):
 
 def main():
     project = read_project()
+    if project is None:
+        if os.path.exists(DESTINATION):
+            print("already converted:", DESTINATION)
+            return 0
+        raise SystemExit("no project source and no converted project")
     target = next(item for item in project["targets"] if item["name"] == TARGET)
 
     objects = []

@@ -100,9 +100,13 @@ struct SystemCameraSource: CameraAccessSource {
             .builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera,
             .builtInDualCamera, .builtInDualWideCamera, .builtInTripleCamera,
         ]
+        // The foldable's two cameras arrive with iOS 27.1, so an SDK before it
+        // names neither and asks only for the cameras it knows.
+        #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
         if #available(iOS 27.1, *) {
             types += [.builtInOuterUltraWideCamera, .builtInInnerUltraWideCamera]
         }
+        #endif
         return !AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .front)
             .devices.isEmpty
     }

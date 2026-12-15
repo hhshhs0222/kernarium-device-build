@@ -279,7 +279,11 @@ private final class CoreMotionDevice: MotionDevice, @unchecked Sendable {
             magnetometer: manager.isMagnetometerAvailable, deviceMotion: manager.isDeviceMotionAvailable,
             northFrame: { CMMotionManager.availableAttitudeReferenceFrames().contains(.xMagneticNorthZVertical) },
             authorization: {
+                // iOS 27 states a motion permission; the SDK before it has no
+                // such property, so that build asks nothing and reports none.
+                #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270200
                 if #available(iOS 27.2, *) { return CMMotionManager.authorizationStatus }
+                #endif
                 return nil
             })
         // Once, so that a tester's log says whether this iOS states a motion

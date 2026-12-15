@@ -271,6 +271,15 @@ private final class CoreMotionDevice: MotionDevice, @unchecked Sendable {
         field.stop()
     }
 
+    /// iOS 27 states a motion permission; a build against an earlier SDK has no
+    /// such property, asks nothing and reports none.
+    private static var motionPermission: CMAuthorizationStatus? {
+        #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270200
+        if #available(iOS 27.2, *) { return CMMotionManager.authorizationStatus }
+        #endif
+        return nil
+    }
+
     var hasAccelerometer: Bool { manager.isAccelerometerAvailable }
     var hasGyroscope: Bool { manager.isGyroAvailable }
 
@@ -278,14 +287,7 @@ private final class CoreMotionDevice: MotionDevice, @unchecked Sendable {
         let assessment = CompassSource.assess(
             magnetometer: manager.isMagnetometerAvailable, deviceMotion: manager.isDeviceMotionAvailable,
             northFrame: { CMMotionManager.availableAttitudeReferenceFrames().contains(.xMagneticNorthZVertical) },
-            authorization: {
-                // iOS 27 states a motion permission; the SDK before it has no
-                // such property, so that build asks nothing and reports none.
-                #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270200
-                if #available(iOS 27.2, *) { return CMMotionManager.authorizationStatus }
-                #endif
-                return nil
-            })
+            authorization: { motionPermission })
         // Once, so that a tester's log says whether this iOS states a motion
         // permission and what it was.
         if Self.reported.withLock({ let first = !$0; $0 = true; return first }) {

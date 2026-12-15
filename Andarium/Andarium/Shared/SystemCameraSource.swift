@@ -108,7 +108,7 @@ struct SystemCameraSource: CameraAccessSource {
     /// The foldable's two cameras arrive with iOS 27.1, so an SDK before it
     /// names neither and asks only for the cameras it knows.
     private static var foldableCameraTypes: [AVCaptureDevice.DeviceType] {
-        #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+        #if KERNARIUM_IOS27_SDK
         if #available(iOS 27.1, *) {
             return [.builtInOuterUltraWideCamera, .builtInInnerUltraWideCamera]
         }

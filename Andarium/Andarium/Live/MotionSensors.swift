@@ -274,7 +274,7 @@ private final class CoreMotionDevice: MotionDevice, @unchecked Sendable {
     /// iOS 27 states a motion permission; a build against an earlier SDK has no
     /// such property, asks nothing and reports none.
     private static var motionPermission: CMAuthorizationStatus? {
-        #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270200
+        #if KERNARIUM_IOS27_SDK
         if #available(iOS 27.2, *) { return CMMotionManager.authorizationStatus }
         #endif
         return nil

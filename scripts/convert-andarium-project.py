@@ -45,8 +45,6 @@ SOURCE_FOLDERS = [
     "../GuestHost/Sources",
 ]
 RESOURCE_FILES = [
-    ("Andarium/Shared/Assets.xcassets", "folder.assetcatalog"),
-    ("Andarium/Shared/DuskJade.icon", "folder.icon-composer"),
     ("Localization/Localizable.xcstrings", "text.json.xcstrings"),
     ("Localization/InfoPlist.xcstrings", "text.json.xcstrings"),
     ("Localization/WhatsNew.xcstrings", "text.json.xcstrings"),
@@ -163,7 +161,16 @@ def main():
             objects.append(body)
         return object_id
 
-    source_refs = [file_ref(path, path, folder=True) for path in SOURCE_FOLDERS]
+    # Xcode 26 adds the files below a synchronised folder by itself; a plain
+    # folder reference in the sources phase compiles nothing any more.
+    sync_groups = []
+    for path in SOURCE_FOLDERS:
+        object_id = ident("sync:" + path)
+        sync_groups.append(object_id)
+        objects.append(
+            '\t\t%s /* %s */ = {\n\t\t\tisa = PBXFileSystemSynchronizedRootGroup;\n'
+            '\t\t\tpath = "%s";\n\t\t\tsourceTree = "<group>";\n\t\t};'
+            % (object_id, os.path.basename(path), path))
     resource_refs = [file_ref(path, path, file_type) for path, file_type in RESOURCE_FILES]
     framework_refs = []
     for name in EMBEDDED_FRAMEWORKS:
@@ -190,11 +197,6 @@ def main():
     # Build files ---------------------------------------------------------
     build_files = []
     source_build_ids = []
-    for object_id in source_refs:
-        build_id = ident("build:src:" + object_id)
-        build_files.append('\t\t%s /* in Sources */ = {isa = PBXBuildFile; fileRef = %s; };'
-                           % (build_id, object_id))
-        source_build_ids.append(build_id)
 
     resource_build_ids = []
     for object_id in resource_refs:
@@ -285,7 +287,7 @@ def main():
     # Groups --------------------------------------------------------------
     source_group = ident("group:sources")
     source_children = "\n".join("\t\t\t\t%s /* %s */," % (ref, os.path.basename(path))
-                               for ref, path in zip(source_refs, SOURCE_FOLDERS))
+                               for ref, path in zip(sync_groups, SOURCE_FOLDERS))
     objects.append(
         '\t\t%s /* Andarium */ = {\n\t\t\tisa = PBXGroup;\n\t\t\tchildren = (\n%s\n'
         '\t\t\t);\n\t\t\tsourceTree = "<group>";\n\t\t};' % (source_group, source_children))
@@ -391,11 +393,14 @@ def main():
         '\t\t\tbuildConfigurationList = %s /* Build configuration list for '
         'PBXNativeTarget "%s" */;\n\t\t\tbuildPhases = (\n%s\n\t\t\t);\n'
         '\t\t\tbuildRules = (\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t);\n'
+        '\t\t\tfileSystemSynchronizedGroups = (\n%s\n\t\t\t);\n'
         '\t\t\tname = %s;\n\t\t\tpackageProductDependencies = (\n%s\n\t\t\t);\n'
         '\t\t\tproductName = %s;\n\t\t\tproductReference = %s /* Andarium.app */;\n'
         '\t\t\tproductType = "%s";\n\t\t};'
-        % (target_id, TARGET, target_config_list, TARGET, phase_lines, TARGET,
-           product_dependency_lines, TARGET, product_ref, PRODUCT_TYPE))
+        % (target_id, TARGET, target_config_list, TARGET, phase_lines,
+           "\n".join("\t\t\t\t%s /* %s */," % (ref, os.path.basename(path))
+                     for ref, path in zip(sync_groups, SOURCE_FOLDERS)),
+           TARGET, product_dependency_lines, TARGET, product_ref, PRODUCT_TYPE))
 
     project_id = ident("project")
     package_lines = "\n".join(
@@ -445,6 +450,9 @@ def main():
         "/* Begin PBXSourcesBuildPhase section */\n" + "\n".join(
             item for item in objects if "PBXSourcesBuildPhase" in item) +
         "\n/* End PBXSourcesBuildPhase section */",
+        "/* Begin PBXFileSystemSynchronizedRootGroup section */\n" + "\n".join(
+            item for item in objects if "PBXFileSystemSynchronizedRootGroup" in item) +
+        "\n/* End PBXFileSystemSynchronizedRootGroup section */",
         "/* Begin PBXShellScriptBuildPhase section */\n" + "\n".join(
             item for item in objects if "PBXShellScriptBuildPhase" in item) +
         "\n/* End PBXShellScriptBuildPhase section */",

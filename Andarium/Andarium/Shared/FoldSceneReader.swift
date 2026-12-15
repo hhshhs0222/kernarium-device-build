@@ -31,6 +31,10 @@ final class FoldSceneReader {
     var reportsHinge: Bool { hinge != nil }
 
     func attach(to view: UIView) {
+        // The hinge, the reserved regions and the interaction that reports them
+        // arrive with iOS 27.1: a build against an earlier SDK attaches nothing
+        // and never reports a fold.
+        #if KERNARIUM_IOS27_SDK
         guard #available(iOS 27.1, *), interaction == nil, UIDevice.current.userInterfaceIdiom == .phone else {
             return
         }
@@ -39,12 +43,14 @@ final class FoldSceneReader {
         }
         view.addInteraction(interaction)
         self.interaction = interaction
+        #endif
     }
 
     /// Only an update without a hinge (the interaction left the view
     /// hierarchy's display) clears the reading. A status the system adds or
     /// cannot tell (`.unknown`) leaves the last one in place, so that a blip in
     /// the sensor does not swap the session's layout for the phone's and back.
+    #if KERNARIUM_IOS27_SDK
     @available(iOS 27.1, *)
     private func hingeReported(_ reported: UIHinge?) {
         let next: FoldReading.Hinge? = switch reported?.status {
@@ -58,11 +64,13 @@ final class FoldSceneReader {
         hinge = next
         hingeDidChange?()
     }
+    #endif
 
     /// The scene root's view as the system reports it now; nil on a display
     /// that does not fold.
     func read(_ view: UIView) -> FoldReading? {
         if let stub { return stub() }
+        #if KERNARIUM_IOS27_SDK
         guard #available(iOS 27.1, *), hinge != nil else { return nil }
         let window = view.bounds
         let safe = window.inset(by: view.safeAreaInsets)
@@ -70,5 +78,8 @@ final class FoldSceneReader {
             .map { FoldReading.Region(frame: $0.frame, isActive: $0.isActive) }
         let occlusions = view.reservedRegions(kind: .occlusion).map(\.frame)
         return FoldReading(window: window, safeArea: safe, hinge: hinge, division: division, occlusions: occlusions)
+        #else
+        return nil
+        #endif
     }
 }

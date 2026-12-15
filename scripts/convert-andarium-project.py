@@ -74,6 +74,10 @@ def identifier(name):
 
 
 def read_project():
+    if not os.path.exists(SOURCE):
+        # Already converted: the JSON project was moved aside by an earlier run
+        # because Xcode 26 sees it first and refuses to read the folder.
+        raise SystemExit("%s is absent; nothing to convert" % SOURCE)
     text = open(SOURCE, encoding="utf-8").read()
     text = re.sub(r",(\s*[}\]])", r"\1", text)
     return json.loads(text)
@@ -454,6 +458,9 @@ def main():
     with open(SCHEME, "w", encoding="utf-8") as handle:
         handle.write(SCHEME_TEMPLATE.replace("@ID@", target_id).replace("@NAME@", TARGET))
 
+    # Xcode prefers the JSON project when both are present, so take it out of the
+    # way; the conversion above is now the only project the folder carries.
+    os.replace(SOURCE, SOURCE + ".upstream")
     print("wrote", DESTINATION)
     print("wrote", SCHEME)
 

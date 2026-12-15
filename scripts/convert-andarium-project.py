@@ -268,7 +268,9 @@ def main():
 
     embed_script = script_phase(
         "embed-kosmickrisp", "Embed KosmicKrisp (device only)",
-        '"$SRCROOT/../Kernarium/scripts/embed-device-framework.sh" '
+        # The device build draws with the software rasteriser, so it carries no
+        # KosmicKrisp: the embed step accepts the framework being absent.
+        '"$SRCROOT/../Kernarium/scripts/embed-device-framework.sh" --optional '
         '"$SRCROOT/../.build/kernarium-xcframeworks/KosmicKrisp.xcframework"\n')
     aot_script = script_phase(
         "embed-aot", "Embed UmlArm64Aot (when packaged)",

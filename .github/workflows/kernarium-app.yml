@@ -199,12 +199,18 @@ jobs:
       - name: Build the Andarium app
         run: |
           set -o pipefail
+          # The whole log goes to a file: the interesting part of a failed
+          # compile is not always in its last lines.
           xcodebuild -project Andarium/Andarium.xcodeproj \
             -scheme Andarium -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath build/Andarium.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            archive 2>&1 | tail -60
+            archive > build/andarium-build.log 2>&1 || status=$?
+          grep -nE "error:|Failed frontend|Stack dump|Segmentation|Please submit a bug" \
+            build/andarium-build.log | head -60 || true
+          tail -20 build/andarium-build.log || true
+          exit ${status:-0}
 
       - name: Package unsigned IPA
         if: always()

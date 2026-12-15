@@ -522,6 +522,11 @@ struct AppEntry {
     static func drawsGuestGraphics() -> Bool {
         #if targetEnvironment(simulator)
         return true
+        #elseif KERNARIUM_DEVICE_SOFTWARE_GRAPHICS
+        // A device build that carries the software rasteriser (the ios-software
+        // llvmpipe/softpipe prefix) draws the guest with the CPU, so it has no
+        // Metal 4 device to require and every chip can run it.
+        return true
         #else
         return MTLCreateSystemDefaultDevice()?.supportsFamily(.metal4) ?? false
         #endif

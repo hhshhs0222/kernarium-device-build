@@ -29,6 +29,9 @@ SOURCE = os.path.join(PROJECT_DIR, "Andarium.xcodeproj", "project.xcproj")
 DESTINATION = os.path.join(PROJECT_DIR, "Andarium.xcodeproj", "project.pbxproj")
 SCHEME = os.path.join(PROJECT_DIR, "Andarium.xcodeproj", "xcshareddata",
                       "xcschemes", "Andarium.xcscheme")
+# Where the JSON project goes: outside the bundle, because Xcode scans the bundle
+# for "*.xcproj" and would try to read the backup instead of the conversion.
+BACKUP = os.path.join(PROJECT_DIR, "UpstreamProjectJSON", "project.xcproj")
 
 # The product the device build makes.
 TARGET = "Andarium"
@@ -465,7 +468,11 @@ def main():
 
     # Xcode prefers the JSON project when both are present, so take it out of the
     # way; the conversion above is now the only project the folder carries.
-    os.replace(SOURCE, SOURCE + ".upstream")
+    if os.path.exists(BACKUP):
+        os.remove(SOURCE)
+    else:
+        os.makedirs(os.path.dirname(BACKUP), exist_ok=True)
+        os.replace(SOURCE, BACKUP)
     print("wrote", DESTINATION)
     print("wrote", SCHEME)
 

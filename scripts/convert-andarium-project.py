@@ -122,7 +122,9 @@ def build_settings_block(settings, indent="\t\t\t\t"):
                 lines.append('%s\t"%s",' % (indent, item))
             lines.append('%s);' % indent)
         else:
-            lines.append("%s%s = %s;" % (indent, key, quote(value)))
+            # A conditional key such as EXCLUDED_ARCHS[sdk=iphonesimulator*] takes
+            # brackets and an equals sign, so it has to be quoted as well.
+            lines.append("%s%s = %s;" % (indent, quote(key), quote(value)))
     return "\n".join(lines)
 
 

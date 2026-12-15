@@ -98,7 +98,9 @@ def quote(value):
     if isinstance(value, list):
         return "(\n" + "".join('\t\t\t\t"%s",\n' % item for item in value) + "\t\t\t)"
     text = str(value)
-    if re.fullmatch(r"[A-Za-z0-9_./$(){}+=@:,*-]+", text) and text:
+    # An unquoted OpenStep plist token takes letters, digits and _ . / $ : @
+    # only; anything with + - ( ) { } = , or a space has to be quoted.
+    if re.fullmatch(r"[A-Za-z0-9_./$:@]+", text) and text:
         return text
     return '"%s"' % text.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -161,9 +163,9 @@ def main():
         framework_refs.append(object_id)
 
     xcconfig_ref = ident("fileref:xcconfig")
-    objects.append('\t\t%s /* Andarium.xcconfig */ = {isa = PBXFileReference; '
-                   'lastKnownFileType = text.xcconfig; path = Andarium.xcconfig; '
-                   'sourceTree = "<group>"; };' % xcconfig_ref)
+    file_refs[xcconfig_ref] = ('\t\t%s /* Andarium.xcconfig */ = {isa = PBXFileReference; '
+                               'lastKnownFileType = text.xcconfig; path = Andarium.xcconfig; '
+                               'sourceTree = "<group>"; };' % xcconfig_ref)
 
     product_ref = ident("fileref:product")
     product_body = ('\t\t%s /* Andarium.app */ = {isa = PBXFileReference; '

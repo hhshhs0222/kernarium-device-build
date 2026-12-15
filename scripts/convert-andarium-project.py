@@ -462,6 +462,17 @@ def main():
     with open(DESTINATION, "w", encoding="utf-8") as handle:
         handle.write(header + sections + footer)
 
+    # Xcode refuses a project bundle without its workspace, so write the one
+    # Xcode would create for a project that has nothing to embed.
+    workspace = os.path.join(PROJECT_DIR, "Andarium.xcodeproj", "project.xcworkspace")
+    os.makedirs(workspace, exist_ok=True)
+    with open(os.path.join(workspace, "contents.xcworkspacedata"), "w",
+              encoding="utf-8") as handle:
+        handle.write('<?xml version="1.0" encoding="UTF-8"?>\n'
+                     '<Workspace\n   version = "1.0">\n'
+                     '   <FileRef\n      location = "self:">\n'
+                     '   </FileRef>\n</Workspace>\n')
+
     os.makedirs(os.path.dirname(SCHEME), exist_ok=True)
     with open(SCHEME, "w", encoding="utf-8") as handle:
         handle.write(SCHEME_TEMPLATE.replace("@ID@", target_id).replace("@NAME@", TARGET))

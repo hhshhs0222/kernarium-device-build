@@ -77,11 +77,11 @@ def identifier(name):
 
 
 def read_project():
-    if not os.path.exists(SOURCE):
+    if not os.path.exists(SOURCE) and not os.path.exists(BACKUP):
         # Already converted: the JSON project was moved aside by an earlier run
         # because Xcode 26 sees it first and refuses to read the folder.
         return None
-    text = open(SOURCE, encoding="utf-8").read()
+    text = open(SOURCE if os.path.exists(SOURCE) else BACKUP, encoding="utf-8").read()
     text = re.sub(r",(\s*[}\]])", r"\1", text)
     return json.loads(text)
 
@@ -403,9 +403,9 @@ def main():
         '\t\t%s /* Project object */ = {\n\t\t\tisa = PBXProject;\n'
         '\t\t\tattributes = {\n\t\t\t\tBuildIndependentTargetsInParallel = 1;\n'
         '\t\t\t\tLastSwiftUpdateCheck = 2600;\n\t\t\t\tLastUpgradeCheck = 2600;\n'
+        '\t\t\t\tpreferredProjectObjectVersion = 77;\n'
         '\t\t\t};\n\t\t\tbuildConfigurationList = %s /* Build configuration list for '
         'PBXProject "Andarium" */;\n'
-        '\t\t\tcompatibilityVersion = "Xcode 14.0";\n'
         '\t\t\tdevelopmentRegion = en;\n\t\t\thasScannedForEncodings = 0;\n'
         '\t\t\tknownRegions = (\n\t\t\t\ten,\n\t\t\t\tBase,\n\t\t\t);\n'
         '\t\t\tmainGroup = %s;\n\t\t\tpackageReferences = (\n%s\n\t\t\t);\n'
@@ -416,7 +416,7 @@ def main():
            products_group, target_id, TARGET))
 
     header = ("// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tclasses = {\n\t};\n"
-              "\tobjectVersion = 56;\n\tobjects = {\n\n")
+              "\tobjectVersion = 77;\n\tobjects = {\n\n")
     sections = "\n\n".join([
         "/* Begin PBXBuildFile section */\n" + "\n".join(build_files) +
         "\n/* End PBXBuildFile section */",
@@ -469,7 +469,8 @@ def main():
     # Xcode prefers the JSON project when both are present, so take it out of the
     # way; the conversion above is now the only project the folder carries.
     if os.path.exists(BACKUP):
-        os.remove(SOURCE)
+        if os.path.exists(SOURCE):
+            os.remove(SOURCE)
     else:
         os.makedirs(os.path.dirname(BACKUP), exist_ok=True)
         os.replace(SOURCE, BACKUP)
